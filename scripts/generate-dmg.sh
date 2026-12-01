@@ -33,7 +33,11 @@ lipo "$app/Contents/MacOS/StreamLight" -verify_arch "$arch"
 # Ad-hoc signing permits local testing on Apple Silicon. This is not notarization.
 codesign --force --deep --sign "${SIGNING_IDENTITY:--}" "$app"
 codesign --verify --deep --strict "$app"
-QT_QPA_PLATFORM=offscreen "$app/Contents/MacOS/StreamLight" --version
+if [[ "$arch" == "$(uname -m)" ]]; then
+  QT_QPA_PLATFORM=offscreen "$app/Contents/MacOS/StreamLight" --version
+else
+  echo "Cross-compiled $arch: runtime check requires a matching Mac."
+fi
 ln -s /Applications "$staging/Applications"
 cp "$source_root/LICENSE" "$staging/LICENSE.txt"
 output="$source_root/dist/StreamLight-$version-macos-$arch.dmg"

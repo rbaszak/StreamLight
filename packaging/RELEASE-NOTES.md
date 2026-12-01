@@ -4,7 +4,7 @@ Experimental unofficial StreamLight fork, developed using GPT Codex. Not fully t
 
 Choose `.pkg.tar.zst` for current CachyOS/Arch; `.deb` for Ubuntu 22.04+/Mint 21+; `.AppImage` for a portable Linux build (X11/XWayland). macOS DMGs are separate for Apple Silicon (`arm64`) and Intel (`x86_64`): open and drag StreamLight to Applications. Windows offers an installer and ZIP.
 
-macOS builds are ad-hoc signed and not notarized; Windows packages are unsigned. See the repository README and BUILDING.md for installation, limitations and source/build instructions. SHA256SUMS covers all attached packages.
+macOS builds are ad-hoc signed and not notarized; Windows packages are unsigned. The Apple Silicon package is cross-compiled on an Intel Mac and has not been run on ARM hardware. See the repository README and BUILDING.md for installation, limitations and source/build instructions. SHA256SUMS covers all attached packages.
 
 The client includes default-host startup and the upstream author's configurable menu sounds. StreamTweak remains a Windows-only host.
 

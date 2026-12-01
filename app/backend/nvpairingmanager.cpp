@@ -128,7 +128,12 @@ NvPairingManager::getSignatureFromPemCert(const QByteArray& certificate)
     X509_get0_signature(&asnSignature, NULL, cert);
 #endif
 
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
     QByteArray signature(reinterpret_cast<char*>(asnSignature->data), asnSignature->length);
+#else
+    QByteArray signature(reinterpret_cast<const char*>(ASN1_STRING_get0_data(asnSignature)),
+                         ASN1_STRING_length(asnSignature));
+#endif
 
     X509_free(cert);
 
@@ -287,7 +292,12 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
 #endif
 
     challengeResponse.append(challengeResponseData.data() + hashLength, 16);
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
     challengeResponse.append(reinterpret_cast<char*>(asnSignature->data), asnSignature->length);
+#else
+    challengeResponse.append(reinterpret_cast<const char*>(ASN1_STRING_get0_data(asnSignature)),
+                             ASN1_STRING_length(asnSignature));
+#endif
     challengeResponse.append(clientSecretData);
 
     QByteArray paddedHash = QCryptographicHash::hash(challengeResponse, hashAlgo);
