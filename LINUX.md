@@ -58,20 +58,19 @@ kliknięcie lub przewinięcie anuluje automatyczne wejście. Powrót z bibliotek
 streamingu nie ponawia automatycznego wejścia. Host jest zapisany po UUID i aliasie,
 nie po nazwie, IP ani pozycji na liście.
 
-Usuń wybór przez **Options → Clear default host** lub **Settings → Session →
+Usuń wybór przez **Options → Clear default host** lub **Settings → Interface →
 Default host at startup → Clear**. Drugie miejsce działa również po usunięciu hosta.
 
-**Settings → Session → Menu sounds / Menu sound volume** steruje dźwiękami menu.
-Domyślnie są włączone z głośnością 25%. Krótkie oryginalne tony obejmują nawigację,
-zatwierdzenie i cofnięcie. Nie zawierają nagrań Steam. Działają przez SDL, bez nowej
-zależności QtMultimedia. Wyłączenie dźwięków, utrata aktywności okna i rozpoczęcie
-streamingu zamykają urządzenie audio menu. Brak urządzenia audio nie blokuje GUI.
+**Settings → Interface → Navigation sounds** steruje dźwiękami autora StreamLight.
+Od scalenia 8.8.4 używamy jego plików WAV i obsługi interakcji. Windows odtwarza je
+przez XAudio2, Linux/macOS przez SDL. Poprzednie wyciszenie i głośność naszego forka
+są przenoszone jednorazowo; przy świeżej instalacji obowiązują domyślne wartości autora.
+Rozpoczęcie streamingu zwalnia urządzenie dźwięków menu. Brak audio nie blokuje GUI.
 
-Testy `tests/menu/menu.pro` sprawdzają trwałość ustawień, wybór hosta po zmianie
-kolejności, przypadki offline/niesparowany/brak hosta, parametry sygnału audio,
-zwalnianie audio oraz kliknięcia aktywnych i wyłączonych kontrolek. Testy GUI
-w `tests/menu/` korzystają wyłącznie z fikcyjnego hosta w osobnym kontenerze.
-
+Istniejące testy `tests/menu/menu.pro` dotyczą teraz ustawienia i wyboru domyślnego
+hosta oraz przepuszczania wejścia. Testy starego generatora tonów zostały usunięte
+wraz z generatorem. Skrypty GUI w `tests/menu/` opisują historyczny interfejs 5.7;
+aktualne kontrole startu paczek są w pipeline i `tests/packaging/`.
 ### Obsługa platformy
 
 Build zachowuje X11, Wayland, VA-API, VDPAU, DRM/EGL i Vulkan/libplacebo.

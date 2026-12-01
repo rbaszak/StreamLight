@@ -9,11 +9,11 @@ Repository: https://github.com/rbaszak/StreamLight. Preserve the upstream histor
 - Arch/CachyOS package inside `packaging/arch/Dockerfile`, with menu tests and GUI smoke test.
 - AppImage and `.deb` on Ubuntu 22.04 using Qt 6.8.3 and the dependency versions in `build-appimage.yml` (adapted from drainerlight).
 - Separate macOS arm64 and x86_64 DMGs with Qt 6.8.3 and the vendored universal libraries.
-- Windows x64 using MSVC 2022, Qt 6.8.3, vendored libraries and Inno Setup 6.
+- Windows x64 using MSVC 2022, Qt 6.12.0, vendored libraries and Inno Setup 6.
 
 Fork Actions may initially need to be enabled in GitHub's Actions tab. Public standard GitHub-hosted runners can build the platforms concurrently; account settings and quotas still apply. No Mac, Apple developer account or Windows machine is required on the maintainer's desk for these CI builds. Apple notarization and Windows signing are not configured.
 
-After reviewing successful branch builds, create and push a version tag, e.g. `v5.7.1`. The release job waits for **all** build jobs, adds SHA256SUMS, and publishes a prerelease. Do not reuse an existing release tag. Increment `pkgrel` in `packaging/arch/PKGBUILD`, `PACKAGE_REVISION` default in `scripts/build-deb.sh` together; update `app/version.txt` when the upstream application version changes. Tag naming affects DMG/AppImage/Windows filenames; native package versions come from app/version.txt plus their package revision.
+After reviewing successful branch builds, create and push a version tag, e.g. `v8.8.4-r1`. The release job waits for **all** build jobs, adds SHA256SUMS, and publishes a prerelease. Do not reuse an existing release tag. Increment `pkgrel` in `packaging/arch/PKGBUILD`, `PACKAGE_REVISION` default in `scripts/build-deb.sh` together; update `app/version.txt` when the upstream application version changes. Tag naming affects DMG/AppImage/Windows filenames; native package versions come from app/version.txt plus their package revision.
 
 Build outputs under `dist/` are ignored by Git. Artifacts remain available on successful individual jobs if another platform fails, but the release is not published until the whole matrix passes.
 
@@ -31,7 +31,7 @@ The script generates the application icon, builds `StreamLight.app`, bundles Qt/
 
 ## Local Windows
 
-Use an x64 Visual Studio 2022 developer shell with Qt 6.8.3 `msvc2022_64/bin` and Inno Setup 6 on PATH:
+Use an x64 Visual Studio 2022 developer shell with Qt 6.12.0 `msvc2022_64/bin` and Inno Setup 6 on PATH:
 
 ```powershell
 ./scripts/build-windows.ps1

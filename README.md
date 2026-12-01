@@ -20,7 +20,7 @@ Now merged with **FoggyBytes/StreamLight 8.8.4**. Our default-host startup, cros
 
 - **Linux packages:** native CachyOS/Arch package, portable AppImage, and a DEB for Ubuntu/Mint with bundled Qt. Native Arch builds retain Wayland, X11 and DRM; portable builds use X11/XWayland.
 - **macOS packages:** drag-to-Applications DMGs for Apple Silicon and Intel, with the app icon and bundled Qt/runtime libraries. Experimental, ad-hoc signed builds for macOS 12+.
-- **Default host at startup:** open a host's **Options** and set it as the default. When it is online and paired, StreamLight opens its library automatically. If it is unavailable, you stay on the host screen; this does not launch a game or wake the host. Clear the choice in its options or **Settings → Session**.
+- **Default host at startup:** open a host's **Options** and set it as the default. When it is online and paired, StreamLight opens its library automatically. If it is unavailable, you stay on the host screen; this does not launch a game or wake the host. Clear the choice in its options or **Settings → Interface**.
 - **Upstream menu sounds:** the author's navigation, confirmation and back WAV files, with his settings and input handling. Linux/macOS use SDL for playback; Windows uses XAudio2. Earlier fork mute/volume preferences migrate automatically.
 - **Cross-platform Releases:** one version tag builds CachyOS/Arch, AppImage, DEB, both macOS architectures and Windows installer/ZIP. Publication waits for the build and test jobs to pass.
 - **Optional Steam artwork:** supplied images for the library cover, wide tile, background, logo and shortcut icon; see [Steam artwork](#-optional-steam-artwork).
