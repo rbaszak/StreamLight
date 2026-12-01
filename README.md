@@ -16,7 +16,7 @@ Browse your hosts and game libraries from the sofa, customize streaming profiles
 
 ## ✨ New in this fork
 
-Now merged with **FoggyBytes/StreamLight 8.8.4**. Our default-host startup, cross-platform packages, GPT Codex attribution and optional Steam artwork remain. Upgrade this fork from its Releases page; upstream''s Windows self-updater is intentionally disabled to avoid replacing the fork.
+Now merged with **FoggyBytes/StreamLight 8.8.4**. Our default-host startup, cross-platform packages, GPT Codex attribution and optional Steam artwork remain. Upgrade this fork from its Releases page; upstream's Windows self-updater is intentionally disabled to avoid replacing the fork.
 
 - **Linux packages:** native CachyOS/Arch package, portable AppImage, and a DEB for Ubuntu/Mint with bundled Qt. Native Arch builds retain Wayland, X11 and DRM; portable builds use X11/XWayland.
 - **macOS packages:** drag-to-Applications DMGs for Apple Silicon and Intel, with the app icon and bundled Qt/runtime libraries. Experimental, ad-hoc signed builds for macOS 12+.

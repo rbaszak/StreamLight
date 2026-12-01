@@ -1,8 +1,8 @@
 # Lokalny StreamLight na CachyOS (x86_64)
 
-Fork bazuje na FoggyBytes/StreamLight, commit
-`cbb767629120fd7ea83163d8da642f3773a5122d` (5.7.0).
-Zmiany są lokalne, na gałęzi `codex/linux-build`.
+Fork zawiera zmiany FoggyBytes/StreamLight 8.8.4 (`b02972e`).
+Repozytorium i gotowe paczki: https://github.com/rbaszak/StreamLight/releases.
+Dalsze sekcje z numerami 5.7 opisują historię portu i wcześniejsze sprawdzenia.
 
 ## Budowanie na Windows
 
@@ -15,7 +15,7 @@ W PowerShell, w katalogu projektu:
 
 Opcjonalnie `-Jobs 8` zmienia liczbę równoległych kompilacji.
 Zależności instalowane są w kontenerze Arch Linux. Wynik trafia do `dist/`:
-`streamlight-5.7.0-4-x86_64.pkg.tar.zst`, `SHA256SUMS` i lista wersji zależności.
+`streamlight-8.8.4-1-x86_64.pkg.tar.zst`, `SHA256SUMS` i lista wersji zależności.
 Obraz korzysta z bieżących repozytoriów Arch, więc kolejne buildy mogą używać
 nowszych bibliotek. Kod kompilowany jest dla zwykłego x86_64, bez `-march=native`.
 Skrypt po kompilacji instaluje paczkę w jednorazowym kontenerze i wykonuje
@@ -28,7 +28,7 @@ Skopiuj paczkę i `SHA256SUMS` na CachyOS. W katalogu z plikami:
 ```bash
 sha256sum -c SHA256SUMS
 sudo pacman -Syu
-sudo pacman -U ./streamlight-5.7.0-4-x86_64.pkg.tar.zst
+sudo pacman -U ./streamlight-8.8.4-1-x86_64.pkg.tar.zst
 streamlight
 ```
 
