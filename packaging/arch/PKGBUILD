@@ -6,7 +6,7 @@ arch=('x86_64')
 url='https://github.com/rbaszak/StreamLight'
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'sdl2-compat'
-         'sdl2_ttf' 'ffmpeg' 'opus' 'openssl' 'libva' 'libvdpau' 'libdrm'
+         'sdl2_ttf' 'ffmpeg' 'opus' 'openssl' 'libssl.so' 'libcrypto.so' 'libva' 'libvdpau' 'libdrm'
          'libplacebo' 'libx11' 'wayland' 'libegl')
 makedepends=('gcc' 'make' 'pkgconf' 'vulkan-headers')
 options=('!debug')
