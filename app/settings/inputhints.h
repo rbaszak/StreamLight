@@ -23,26 +23,17 @@ class InputHints : public QObject
 {
     Q_OBJECT
 
-    /** True when the last real input came from a controller. */
+    /**
+     * True when the prompts should name controller buttons: the last real input came from a
+     * controller, unless Settings pins the prompts one way (StreamingPreferences::inputPrompts).
+     */
     Q_PROPERTY(bool padActive READ padActive NOTIFY padActiveChanged)
 
-    /**
-     * True while the mouse pointer is hidden because the pad is driving.
-     *
-     * ⚠️ Deliberately NOT the same predicate as padActive, and the difference is the reason
-     * this is a second property rather than a binding on the first. `padActive` flips back on
-     * a key press or a mouse CLICK and pointedly ignores mouse movement, because a mouse
-     * knocked on a desk must not repaint every prompt in the interface. A hidden pointer
-     * cannot afford that rule: if only a click brought it back, the way to find an invisible
-     * cursor would be to click blindly with it. So movement counts here and nowhere else.
-     */
-    Q_PROPERTY(bool pointerHidden READ pointerHidden NOTIFY pointerHiddenChanged)
 
 public:
     static InputHints* get(QQmlEngine* engine = nullptr);
 
     bool padActive() const { return m_PadActive; }
-    bool pointerHidden() const { return m_PointerHidden; }
 
     /**
      * A controller button or axis moved for real. Called from the SDL poll loop, never from
@@ -54,6 +45,10 @@ public:
      * Seeds the starting state before anyone has touched anything: a connected controller
      * means prompts start as controller prompts, which is what a handheld user expects to
      * see on the first frame rather than after nudging a stick.
+     *
+     * Ignored once real input has arrived: it is called on every SdlGamepadKeyNavigation
+     * enable(), which also happens on the way back from a stream, and by then the last device
+     * used is a better answer than the devices merely plugged in.
      */
     void seedFromConnectedPads(bool anyConnected);
 
@@ -61,7 +56,6 @@ public:
 
 signals:
     void padActiveChanged();
-    void pointerHiddenChanged();
 
 private:
     explicit InputHints(QObject* parent = nullptr);
@@ -69,7 +63,24 @@ private:
     void setPadActive(bool padActive);
     void setPointerHidden(bool hidden);
 
+    // Recomputes m_PadActive from the detected device and the Settings choice.
+    void updatePadActive();
+
+    // What the input says — the last real device, the "Auto" answer.
+    bool m_PadDetected = false;
+    // What the prompts show: m_PadDetected, or the side Settings pins them to.
     bool m_PadActive = false;
+    bool m_SeenRealInput = false;
+    /*
+     * True while the mouse pointer is hidden because the pad is driving.
+     *
+     * ⚠️ Deliberately NOT the same predicate as padActive. `padActive` flips back on a key
+     * press or a mouse CLICK and pointedly ignores mouse movement, because a mouse knocked on
+     * a desk must not repaint every prompt in the interface. A hidden pointer cannot afford
+     * that rule: if only a click brought it back, the way to find an invisible cursor would be
+     * to click blindly with it. So movement counts here and nowhere else.
+     * (It was also a Q_PROPERTY until 7.0.0, with no reader in QML: removed.)
+     */
     bool m_PointerHidden = false;
 
     // Where the pointer was when it was hidden. Qt Quick manufactures hover events whenever

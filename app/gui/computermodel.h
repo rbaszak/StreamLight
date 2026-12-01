@@ -1,14 +1,40 @@
 #include "backend/computermanager.h"
 #include "streaming/session.h"
 #include "../StreamTweakBridge.h"
+#include "backend/boxartmanager.h"
 
 #include <QAbstractListModel>
+#include <QTimer>
 #include <QHash>
 #include <QVariantMap>
 
 class ComputerModel : public QAbstractListModel
 {
     Q_OBJECT
+
+    /*
+     * The range of a host card's opacity, in percent (6.0.0). Here, once, because three
+     * places need it and must agree: the setter clamps to it, data() applies the default to
+     * hosts that never set one, and the slider in StageBackgroundDialog is drawn from it.
+     *
+     * ⚠️ The floor is 70 — Marcello's call after trying it (18/09/2026); it was 60 at first.
+     * The reason for having a floor at all is the text, not the card. The card never
+     * disappears at any value — it keeps its border and its contents — but what the name and
+     * the fields are read against is the card's own SCRIM, and the opacity thins that too:
+     * the lower it goes, the more the moving waves behind cut across the host's name.
+     */
+    Q_PROPERTY(int stageOpacityMin READ stageOpacityMin CONSTANT)
+    Q_PROPERTY(int stageOpacityDefault READ stageOpacityDefault CONSTANT)
+
+    /*
+     * Moves every time the rows change places (6.3.1). The list is sorted by name, so a host
+     * renamed, discovered, removed or cloned for Tailscale shifts every row after it — and a
+     * row number held across that names a different host. Anything that has to outlive a
+     * single call (a wake, an update, a dialog left open) keeps the host's uuid instead, and
+     * reads its row back through indexOfUuid() in a binding that also reads this, so the
+     * binding re-runs exactly when the answer can have changed.
+     */
+    Q_PROPERTY(int layoutRevision READ layoutRevision NOTIFY layoutRevisionChanged)
 
     enum Roles
     {
@@ -30,16 +56,25 @@ class ComputerModel : public QAbstractListModel
         ProfileCountRole,
         ActiveProfileSlotRole,
         ActiveProfileNameRole,
-        StageColorFromRole,
-        StageColorToRole,
         StageImageRole,
-        StageSeedRole,
+        HostIdRole,
+        StageOpacityRole,
         StreamTweakEnabledRole,
-        HostIdRole
+        AsleepRole,         // put to sleep by this client, not polled until Wake (6.2.0)
+        PyroWaveTestRole,   // 0 no PyroWave · 1 PyroWave, host too old for the test · 2 testable (7.0.0)
+        ServerRestartRole   // the streaming server's name while a Library Sync and restart restarts it, else "" (8.0.0)
     };
 
 public:
     explicit ComputerModel(QObject* object = nullptr);
+
+    static constexpr int StageOpacityMin     = 70;
+    // Where every host starts — an existing one on its first 6.0.0 launch and a new one
+    // alike, because both arrive with stageOpacity 0 (Marcello, 18/09/2026: 88, then 85, then 90).
+    static constexpr int StageOpacityDefault = 90;
+    int stageOpacityMin() const     { return StageOpacityMin; }
+    int stageOpacityDefault() const { return StageOpacityDefault; }
+    int layoutRevision() const      { return m_LayoutRevision; }
 
     // Must be called before any QAbstractListModel functions
     Q_INVOKABLE void initialize(ComputerManager* computerManager);
@@ -49,6 +84,11 @@ public:
     int rowCount(const QModelIndex &parent) const override;
 
     virtual QHash<int, QByteArray> roleNames() const override;
+
+    /** The host at this row, as something that stays true when the rows move. "" if none. */
+    Q_INVOKABLE QString uuidAt(int computerIndex) const;
+    /** The row this host occupies now, or -1 once it is gone. See layoutRevision. */
+    Q_INVOKABLE int indexOfUuid(const QString& uuid) const;
 
     Q_INVOKABLE void deleteComputer(int computerIndex);
 
@@ -67,8 +107,17 @@ public:
 
     // Asks the host (via StreamTweak) to power off. Requires the host to have
     // approved this client; fire-and-forget over the authenticated bridge.
-    // installUpdates: install pending Windows updates before powering off.
-    Q_INVOKABLE void shutdownHost(int computerIndex, bool installUpdates = false);
+    Q_INVOKABLE void shutdownHost(int computerIndex);
+
+    /**
+     * Host power modes (StreamTweak 8.6.0+). requestPowerCaps answers with
+     * powerCapsReceived(index, supported, modes, wakeLan): `supported` is false for a host
+     * that predates POWERCAPS, whose only mode is the old SHUTDOWN — the dialog shows it as
+     * Shut down and the caller uses shutdownHost(). powerHost sends POWER and reports
+     * powerHostResult(index, mode, ok) once the host has answered.
+     */
+    Q_INVOKABLE void requestPowerCaps(int computerIndex);
+    Q_INVOKABLE void powerHost(int computerIndex, const QString& mode, bool installUpdates);
 
     Q_INVOKABLE void requestStreamTweakStatus(int computerIndex);
 
@@ -91,6 +140,19 @@ public:
      * the host keeps it out of its history and skips its session-start side effects.
      */
     Q_INVOKABLE void requestLockState(int computerIndex);
+
+    /*
+     * 7.0.2: after a Quit session, wait for the host to close the game, then ask StreamTweak
+     * (GAMEALIVE, 9.2.3+) whether the game it launched is still running. The streaming server
+     * can say the app has ended while the game lives on — Vibeshine cannot terminate an Xbox
+     * app game it started through explorer.exe, and its serverinfo then shows nothing — so this
+     * is the only question that sees it. Emits gameStillRunningAfterQuit only on a clear yes;
+     * an older host, the integration off, or "known":false say nothing. By uuid, never by row:
+     * the answer comes seconds later (§80.2).
+     * 8.2.0: a yes is asked again until 32 s after the Quit, and only a yes at the end is said —
+     * a game can take longer than 8 s to go (§98.5).
+     */
+    Q_INVOKABLE void checkGameAfterQuit(const QString& hostUuid, const QString& appName);
     Q_INVOKABLE void markUnlockSession(int computerIndex, bool begin);
 
     /**
@@ -147,15 +209,47 @@ public:
      */
     Q_INVOKABLE void refreshTailscale(int computerIndex);
 
+    /** Sets this host's stage picture (7.0.0: a picture only); an empty path clears it. */
+    Q_INVOKABLE void setHostStageBackground(int computerIndex, const QString& imagePath);
+
+
     /**
-     * Sets this host's stage backdrop. Pass a picture path, OR a "#rrggbb" seed, OR neither
-     * to clear it and fall back to the colours derived from the host name.
-     *
-     * The gradient pair is worked out once, here, and stored on the host — not recomputed
-     * when the stage is drawn, which happens every time the user changes tab.
+     * How opaque this host's card is on Home, in percent (6.0.0). Clamped to
+     * [StageOpacityMin, 100] — see the note on the property for why the floor is where it is.
+     * Stored on the host with the rest of its backdrop.
      */
-    Q_INVOKABLE void setHostStageBackground(int computerIndex, const QString& imagePath,
-                                            const QString& seedColor);
+    Q_INVOKABLE void setHostStageOpacity(int computerIndex, int percent);
+
+    /**
+     * Wake-on-LAN (8.1.0, issue #45): { reported, extra } as "AA:BB:CC:DD:EE:FF" strings, empty
+     * when unknown / not set. "reported" is the MAC /serverinfo gave — the card the host
+     * streams on — and "extra" one the user added for another card of the same PC.
+     */
+    Q_INVOKABLE QVariantMap hostWakeMacs(int computerIndex) const;
+    /**
+     * Sets the extra MAC from what the user typed: twelve hex digits, with or without ':' '-'
+     * or '.' between them; empty clears it. False (and nothing stored) when it is not a MAC,
+     * or is all zeros or a multicast address, which no card has.
+     */
+    Q_INVOKABLE bool setHostWakeMac(int computerIndex, const QString& text);
+
+    /**
+     * The Power popup's last confirmed choice on this host (8.5.1, issue #51): { host, client }
+     * as PowerDialog's mode keys, empty when none. By uuid, like everything the popup keeps
+     * past one call (§80.2). The popup checks each mode against what the machine offers now.
+     */
+    Q_INVOKABLE QVariantMap hostPowerChoice(const QString& hostUuid) const;
+    Q_INVOKABLE void setHostPowerChoice(const QString& hostUuid, const QString& hostMode,
+                                        const QString& clientMode);
+
+    /**
+     * The last three pictures chosen as a host background, newest first, for any host
+     * (7.0.0) — the Background panel offers them so a pad can pick a picture without the
+     * file dialog. Files that no longer exist are dropped on read.
+     */
+    Q_INVOKABLE QStringList recentStagePictures() const;
+    /** Puts @p imagePath at the head of recentStagePictures() (max 3). */
+    Q_INVOKABLE void rememberStagePicture(const QString& imagePath);
 
     /**
      * The StreamTweak integration, per host. Everything that talks to the bridge is gated
@@ -168,6 +262,11 @@ public:
      * away now, not on the next visit to the screen.
      */
     Q_INVOKABLE bool streamTweakEnabled(int computerIndex) const;
+
+    // NvComputer::heldAsleep: this client put the host to sleep and has not woken it since.
+    bool heldAsleep(int computerIndex) const;
+    // The gate on every bridge call: the integration is on AND the host is not held asleep.
+    bool bridgeAllowed(int computerIndex) const;
     Q_INVOKABLE void setStreamTweakEnabled(int computerIndex, bool enabled);
 
     /**
@@ -199,6 +298,37 @@ public:
     /// Options tile.
     Q_INVOKABLE void restoreHostLink(int computerIndex);
 
+    /**
+     * StreamLight 8.0's host section (StreamTweak 10.0.0) — HostSectionScreen.qml.
+     *
+     * requestHostSection asks one read: "DASHBOARD", "APPS", "NVIDIA", "STATS" for the
+     * Dashboard's numbers, or "UPDATESTATE" for updates waiting for a restart — or one of the
+     * Sessions tab's, in their fixed shapes: "SESSIONS <offset> <count> ALL|MINE",
+     * "SESSION <id>", "SERIES <id> <track>", "COVER <id> <n>". The signal carries the command
+     * as sent. Emits hostSectionReceived with the parsed JSON, an EMPTY map when
+     * the host did not answer or predates the verb.
+     *
+     * setHostSetting sends one write. Only the three shapes the host accepts get through —
+     * "SETAUDIO ON|OFF", "SETAPP <16 hex digits> ON|OFF", "SETSENTINEL ON|OFF" — so nothing
+     * from QML can put a path or a free command on the wire. Emits hostSettingResult with the
+     * host's reply ("" on timeout, "ERR" when refused here).
+     */
+    Q_INVOKABLE void requestHostSection(int computerIndex, const QString& verb);
+    Q_INVOKABLE void setHostSetting(int computerIndex, const QString& command);
+
+    /**
+     * The Hue Sync tab (8.4.0). Hue Sync on THIS device: whether it is installed and open, and
+     * "take the lights back" — restart it, which makes it sync again (hueTakeBackDone tells how
+     * it went). The automatic take-back is stored per host, since it is that host's StreamTweak
+     * (10.1.0) that says who holds the bridge; see watchHueLights().
+     */
+    Q_INVOKABLE bool hueClientInstalled() const;
+    Q_INVOKABLE bool hueClientRunning() const;
+    Q_INVOKABLE QString thisDeviceName() const;
+    Q_INVOKABLE void hueTakeBack();
+    Q_INVOKABLE bool hueAutoTakeBack(int computerIndex) const;
+    Q_INVOKABLE void setHueAutoTakeBack(int computerIndex, bool on);
+
     /** True if Tailscale is installed on THIS (client) PC (so the host's Tailscale
      *  endpoint is actually usable from here). Drives the greyed "Tailscale" option. */
     Q_INVOKABLE bool clientHasTailscale() const;
@@ -222,16 +352,23 @@ public:
     Q_INVOKABLE QString hostProfileName(int computerIndex, int slot) const;
     Q_INVOKABLE void setHostProfileName(int computerIndex, int slot, const QString& name);
     Q_INVOKABLE QVariantMap hostProfileSettings(int computerIndex, int slot) const;
-    // What a profile row set to "Global" will actually run at. A profile sits directly on
-    // top of the global settings, so unlike the per-game dialog there is no middle level
-    // to fold in. Formatted for display; see inheritedValueLabels() in settings/appsettings.h.
-    Q_INVOKABLE QVariantMap globalLabels() const;
+    // What a profile row set to "Global" will actually run at, keyed like an override map (8.8.0).
+    // A profile sits directly on the global settings: no middle level. See inheritedValues().
+    Q_INVOKABLE QVariantMap globalValues() const;
     Q_INVOKABLE void setHostProfileSettings(int computerIndex, int slot, const QVariantMap& ov);
     Q_INVOKABLE int addHostProfile(int computerIndex);                // new slot, or -1
     Q_INVOKABLE void removeHostProfile(int computerIndex, int slot);
+    // 8.8.0 (#53): reorder — the profile at `from` goes to `to` (Profiles, Custom order: R3, then ↑↓).
+    Q_INVOKABLE void moveHostProfile(int computerIndex, int from, int to);
+    // 8.8.0 (#53): the host's sort mode (HostProfileManager::SortMode: 0 A–Z, 1 Created, 2 Custom),
+    // the slots in that order, and each profile's creation number (a stable identity across moves).
+    Q_INVOKABLE int hostProfileSortMode(int computerIndex) const;
+    Q_INVOKABLE void setHostProfileSortMode(int computerIndex, int mode);
+    Q_INVOKABLE QVariantList hostProfileOrder(int computerIndex) const;
+    Q_INVOKABLE int hostProfileCreated(int computerIndex, int slot) const;
 
     // The active profile's override as a QVariantMap (keys: width/height/fps/
-    // bitrate/hdr/codec/framepacing/audio/hue). Empty when no profile is active.
+    // bitrate/hdr/codec/framepacing/audio/…). Empty when no profile is active.
     Q_INVOKABLE QVariantMap hostActiveOverride(int computerIndex) const;
 
     // ── Last played (5.7.0) ──────────────────────────────────────────────────────────────
@@ -249,6 +386,24 @@ public:
      */
     Q_INVOKABLE QVariantMap lastPlayedFor(int computerIndex) const;
 
+    // ── Now streaming (6.0.0) ────────────────────────────────────────────────────────────
+    /**
+     * What the host card shows INSTEAD of Last played while the host has a session up: the
+     * running entry's name and artwork, found through `currentGameId` in the app list — the
+     * same source the host page's STREAMING tag reads, so the two screens cannot disagree
+     * about what is running.
+     *
+     * Returns an EMPTY map when the host is not online, has nothing running, or runs an id
+     * its app list does not carry. The card then falls back to Last played, whose button
+     * already opens the host page while the host is busy — never a Resume that could not
+     * find what to resume.
+     */
+    Q_INVOKABLE QVariantMap runningAppFor(int computerIndex) const;
+    // The Library tab's cover for the host's app of that name (8.0.0): this client's own box
+    // art, the host page's picture, fetched from the server when it is not on disk yet ("" until
+    // then; libraryCoverReady says when to ask again). "" for a name the server does not list.
+    Q_INVOKABLE QString libraryCover(int computerIndex, const QString& name);
+
     /// "2 h ago", "yesterday", "3 days ago" — the wording the host used to send with its own
     /// last-session reply, kept identical now that the client works it out for itself.
     static QString formatAgo(const QDateTime& utcStamp);
@@ -256,24 +411,45 @@ public:
 signals:
     void pairingCompleted(QVariant error);
     void connectionTestCompleted(int result, QString blockedPorts);
+    /**
+     * The magic packet is away (or could not be sent at all — no MAC on record, every
+     * send refused). Says nothing about the host: it has not had time to hear it yet.
+     */
+    void wakeCompleted(int computerIndex, bool sent);
     void streamTweakStatusReceived(int computerIndex, QString status);
     void streamTweakAuthReceived(int computerIndex, QString state, QString pin);
 
     // Answer to probeStreamTweakPresence(). `found` is false for a host that is offline,
     // unreachable, or simply not running StreamTweak — the tab says which from what it
     // already knows about the host, so this stays a single bit.
-    void streamTweakPresenceReceived(int computerIndex, bool found);
+    // `clip` is the host's clipboard sharing from the same CAPS reply (6.3.0, §79): "on",
+    // "off", or "" for a StreamTweak older than 8.7.0 (and whenever `found` is false).
+    void streamTweakPresenceReceived(int computerIndex, bool found, QString clip);
 
     /** @param info {allowsLinkControl, currentMbps} — empty map on hosts without NETINFO. */
     void hostNetInfoReceived(int computerIndex, QVariantMap info);
 
     void appStoresReceived(int computerIndex, QVariantMap stores);
     void updateStateReceived(int computerIndex, bool pending);
+    void powerCapsReceived(int computerIndex, bool supported, QStringList modes, bool wakeLan);
+    void powerHostResult(int computerIndex, QString mode, bool ok);
     /** supported=false means the host does not know LOCKSTATE — not that it is unlocked. */
     void lockStateReceived(int computerIndex, bool supported, bool locked);
+    void gameStillRunningAfterQuit(QString hostUuid, QString gameName);
     /** detail is the change being made ("2.5 Gbps → 1 Gbps"), empty once finished. */
     void linkMatchProgress(int computerIndex, bool running, QString detail);
     void updateProgressReceived(int computerIndex, QVariantMap state);
+
+    // StreamLight 8.0's host section.
+    void hostSectionReceived(int computerIndex, QString verb, QVariantMap data);
+    void hostSettingResult(int computerIndex, QString command, QString reply);
+    void libraryCoverReady(int computerIndex);
+    void hueTakeBackDone(bool ok);
+    // From the CAPS reply that starts every authorisation check: whether the host has the
+    // host-section verbs ("host=1", StreamTweak 10.0.0) and its version ("ver=", "" before it).
+    void streamTweakCapsReceived(int computerIndex, bool hostSection, QString version);
+
+    void layoutRevisionChanged();
 
 private slots:
     void handleComputerStateChanged(NvComputer* computer);
@@ -281,9 +457,31 @@ private slots:
     void handlePairingCompleted(NvComputer* computer, QString error);
 
 private:
+    BoxArtManager m_BoxArtManager;      // the Library tab's covers (libraryCover)
     static void rememberStreamTweakSeen(const QString& uuid);
+    void bumpLayoutRevision();
+    // One GAMEALIVE of checkGameAfterQuit(); asks again while the game is still closing (8.2.0).
+    void askGameAliveAfterQuit(const QString& hostUuid, const QString& appName, int attempt);
+
+    // A Library Sync and restart in progress on a host (8.0.0), followed from here and not
+    // from the section, so Home keeps saying "Restarting" after the section is left: for the
+    // minute the server is down, Moonlight's polls see the host offline. Keyed by uuid.
+    struct LibraryJob { QString server; QString phase; qint64 sinceMs = 0; };
+    QHash<QString, LibraryJob> m_LibraryJobs;
+    QTimer m_LibraryJobTimer;
+    void noteLibraryState(const QString& uuid, const QVariantMap& state);
+    void pollLibraryJobs();
+
+    // Hue Sync (8.4.0): the automatic take-back's check, and when Hue Sync was last restarted.
+    QTimer m_HueWatchTimer;
+    qint64 m_HueTakenBackMs = 0;
+    void watchHueLights();
 
     QVector<NvComputer*> m_Computers;
+    int m_LayoutRevision = 0;
+    // The theme the stage pictures were last served for: each theme has its own (13/10/2026),
+    // so a theme change repaints every card.
+    bool m_StageLight = false;
     ComputerManager* m_ComputerManager;
     StreamTweakBridge m_streamTweakBridge;
     // Keyed by host UUID, not list index: the index shifts whenever the model is
@@ -294,4 +492,10 @@ private:
     // reused across re-polls while the host approval is pending; cleared once the
     // host approves/denies so a fresh attempt gets a new PIN.
     QHash<QString, QString> m_streamTweakPins;
+
+    // 8.8.3 (StreamTweak #17): ERR_UNAUTHORIZED on a signed command asks the access state again, but
+    // at most once per host every kReauthGapMs. See reauthAfterRejection().
+    void reauthAfterRejection(int computerIndex, const QString& uuid);
+    QHash<QString, qint64> m_reauthAt;   // uuid → when the access state was last asked again
+    static constexpr qint64 kReauthGapMs = 30000;
 };

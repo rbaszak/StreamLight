@@ -3,6 +3,7 @@
 
 #include <QSettings>
 #include <QStringList>
+#include <QTimeZone>
 
 #define PLAYTIME_PREFIX "playtime/"
 
@@ -27,6 +28,24 @@
 // read instead of loading every record and sorting it by date on every repaint of the card.
 #define SER_LASTGAME    "lastGame"
 
+// The games pinned on this host (6.0.0), as a list of readable names in the host node.
+#define SER_PINNED      "pinned"
+
+// Entries moved by hand to the other tab (6.1.0), one list of readable names per direction.
+#define SER_ASAPPS      "movedToApps"
+#define SER_ASGAMES     "movedToGames"
+
+// The host page's tab the user last chose (6.3.0).
+#define SER_LASTTAB     "lastTab"
+
+// The Power popup's last confirmed choice (8.5.1): the host's mode, then this device's.
+#define SER_POWERHOST   "powerHost"
+#define SER_POWERCLIENT "powerClient"
+
+// How long each game took to come on screen (7.0.2), in its own group per game ('l' prefix):
+// reset() clears a game's HOURS by removing its 'g' group, and a start-up time is not hours.
+#define SER_LAUNCHMS    "launchMs"
+
 PlaytimeManager* PlaytimeManager::get()
 {
     static PlaytimeManager instance;
@@ -44,7 +63,10 @@ QString PlaytimeManager::normalise(const QString& appName)
     // "Hollow  Knight" and "Hollow Knight" are one game. Case folding on top of that, since
     // the streaming server's entry and the library's copy of a title do not always agree on
     // capitalisation.
-    return appName.simplified().toLower();
+    //
+    // ⚠️ Spelled in nvapp.h (6.0.0), because the list's sort now compares pinned names too
+    // and must agree with this store about what counts as the same game.
+    return normaliseGameName(appName);
 }
 
 QString PlaytimeManager::digest(const QString& normalisedName)
@@ -184,7 +206,7 @@ PlaytimeRecord PlaytimeManager::recordFor(const QString& hostUuid, const QString
     const QString stamp = settings.value(QStringLiteral(SER_LASTPLAYED)).toString();
     if (!stamp.isEmpty()) {
         r.lastPlayed = QDateTime::fromString(stamp, Qt::ISODate);
-        r.lastPlayed.setTimeSpec(Qt::UTC);
+        r.lastPlayed.setTimeZone(QTimeZone::UTC);
     }
 
     r.lastFpsAvg          = settings.value(QStringLiteral(SER_FPS),         -1.0f).toFloat();
@@ -233,6 +255,182 @@ void PlaytimeManager::reset(const QString& hostUuid, const QString& appName)
     if (normalise(settings.value(QStringLiteral(SER_LASTGAME)).toString()) == normalise(appName))
         settings.remove(QStringLiteral(SER_LASTGAME));
     settings.endGroup();
+}
+
+QSet<QString> PlaytimeManager::pinnedOn(const QString& hostUuid) const
+{
+    QSet<QString> out;
+    if (hostUuid.isEmpty())
+        return out;
+
+    QSettings settings;
+    settings.beginGroup(hostGroup(hostUuid));
+    const QStringList names = settings.value(QStringLiteral(SER_PINNED)).toStringList();
+    settings.endGroup();
+
+    for (const QString& name : names) {
+        if (!name.isEmpty())
+            out.insert(normalise(name));
+    }
+    return out;
+}
+
+void PlaytimeManager::setPinned(const QString& hostUuid, const QString& appName, bool pinned)
+{
+    if (hostUuid.isEmpty() || appName.isEmpty())
+        return;
+
+    QSettings settings;
+    settings.beginGroup(hostGroup(hostUuid));
+    QStringList names = settings.value(QStringLiteral(SER_PINNED)).toStringList();
+
+    // Drop every spelling of this game first, so pinning twice cannot store it twice and
+    // unpinning removes it whatever capitalisation it was pinned under.
+    const QString key = normalise(appName);
+    for (int i = names.size() - 1; i >= 0; i--) {
+        if (normalise(names.at(i)) == key)
+            names.removeAt(i);
+    }
+    if (pinned)
+        names.append(appName);
+
+    if (names.isEmpty())
+        settings.remove(QStringLiteral(SER_PINNED));
+    else
+        settings.setValue(QStringLiteral(SER_PINNED), names);
+    settings.endGroup();
+}
+
+QHash<QString, bool> PlaytimeManager::categoryOverridesOn(const QString& hostUuid) const
+{
+    QHash<QString, bool> out;
+    if (hostUuid.isEmpty())
+        return out;
+
+    QSettings settings;
+    settings.beginGroup(hostGroup(hostUuid));
+    const QStringList asGames = settings.value(QStringLiteral(SER_ASGAMES)).toStringList();
+    const QStringList asApps  = settings.value(QStringLiteral(SER_ASAPPS)).toStringList();
+    settings.endGroup();
+
+    for (const QString& name : asGames) {
+        if (!name.isEmpty())
+            out.insert(normalise(name), false);
+    }
+    for (const QString& name : asApps) {
+        if (!name.isEmpty())
+            out.insert(normalise(name), true);
+    }
+    return out;
+}
+
+void PlaytimeManager::setCategoryOverride(const QString& hostUuid, const QString& appName,
+                                          bool asApp, bool automatic)
+{
+    if (hostUuid.isEmpty() || appName.isEmpty())
+        return;
+
+    QSettings settings;
+    settings.beginGroup(hostGroup(hostUuid));
+
+    // Out of both lists first, whatever spelling it went in under — then into the one it now
+    // belongs to, unless that is where it would land anyway.
+    const QString key = normalise(appName);
+    for (const char* list : { SER_ASAPPS, SER_ASGAMES }) {
+        QStringList names = settings.value(QLatin1String(list)).toStringList();
+        for (int i = names.size() - 1; i >= 0; i--) {
+            if (normalise(names.at(i)) == key)
+                names.removeAt(i);
+        }
+        if (asApp != automatic && QLatin1String(list) == QLatin1String(asApp ? SER_ASAPPS : SER_ASGAMES))
+            names.append(appName);
+
+        if (names.isEmpty())
+            settings.remove(QLatin1String(list));
+        else
+            settings.setValue(QLatin1String(list), names);
+    }
+    settings.endGroup();
+}
+
+QString PlaytimeManager::lastTabOn(const QString& hostUuid) const
+{
+    if (hostUuid.isEmpty())
+        return QString();
+
+    QSettings settings;
+    return settings.value(hostGroup(hostUuid) + QStringLiteral("/" SER_LASTTAB)).toString();
+}
+
+void PlaytimeManager::setLastTab(const QString& hostUuid, const QString& tab)
+{
+    if (hostUuid.isEmpty() || tab.isEmpty())
+        return;
+
+    QSettings settings;
+    settings.setValue(hostGroup(hostUuid) + QStringLiteral("/" SER_LASTTAB), tab);
+}
+
+QStringList PlaytimeManager::powerChoiceOn(const QString& hostUuid) const
+{
+    if (hostUuid.isEmpty())
+        return { QString(), QString() };
+
+    QSettings settings;
+    const QString group = hostGroup(hostUuid);
+    return { settings.value(group + QStringLiteral("/" SER_POWERHOST)).toString(),
+             settings.value(group + QStringLiteral("/" SER_POWERCLIENT)).toString() };
+}
+
+void PlaytimeManager::setPowerChoice(const QString& hostUuid, const QString& hostMode,
+                                     const QString& clientMode)
+{
+    if (hostUuid.isEmpty() || hostMode.isEmpty() || clientMode.isEmpty())
+        return;
+
+    QSettings settings;
+    const QString group = hostGroup(hostUuid);
+    settings.setValue(group + QStringLiteral("/" SER_POWERHOST), hostMode);
+    settings.setValue(group + QStringLiteral("/" SER_POWERCLIENT), clientMode);
+}
+
+QString PlaytimeManager::launchGroup(const QString& hostUuid, const QString& appName)
+{
+    return hostGroup(hostUuid) + QStringLiteral("/l") + digest(normalise(appName));
+}
+
+void PlaytimeManager::recordLaunchTime(const QString& hostUuid, const QString& appName, qint64 ms)
+{
+    // Zero or less is a host that never said how long it took; past the host's own ceiling it
+    // is a launch that timed out rather than one that worked, and neither may set the bar.
+    if (hostUuid.isEmpty() || appName.isEmpty() || ms <= 0 || ms > kLaunchCeilingMs)
+        return;
+
+    QSettings settings;
+    const QString key = launchGroup(hostUuid, appName) + QStringLiteral("/" SER_LAUNCHMS);
+    QStringList times = settings.value(key).toStringList();
+    times.append(QString::number(ms));
+    while (times.size() > kLaunchesKept)
+        times.removeFirst();
+    settings.setValue(key, times);
+}
+
+qint64 PlaytimeManager::slowLaunchAfterMs(const QString& hostUuid, const QString& appName) const
+{
+    qint64 longest = 0;
+    if (!hostUuid.isEmpty() && !appName.isEmpty()) {
+        QSettings settings;
+        const QStringList times =
+                settings.value(launchGroup(hostUuid, appName) + QStringLiteral("/" SER_LAUNCHMS)).toStringList();
+        for (const QString& t : times)
+            longest = qMax(longest, t.toLongLong());
+    }
+
+    // The slowest of the recent launches that worked, plus a quarter: a game that always
+    // takes a minute and ten is not "taking longer than usual" at a minute and five. The
+    // longest rather than an average, because one warm-cache launch must not make the next
+    // cold one look like trouble. Never earlier than the bar every game had before 7.0.2.
+    return qMax(kDefaultSlowLaunchMs, longest + longest / 4);
 }
 
 void PlaytimeManager::forgetHost(const QString& hostUuid)

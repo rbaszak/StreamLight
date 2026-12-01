@@ -1,5 +1,13 @@
 #include "nvcomputer.h"
+#include "identitymanager.h"
+#include "pyrowaveudpprobe.h"
 #include <Limelight.h>
+
+#include <QUdpSocket>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <vector>
 
 #include <QDebug>
 #include <QUuid>
@@ -18,9 +26,10 @@
 #define RESUME_TIMEOUT_MS 30000
 #define QUIT_TIMEOUT_MS 30000
 
-NvHTTP::NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert, QNetworkAccessManager* nam) :
+NvHTTP::NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert, bool useTrueUid, QNetworkAccessManager* nam) :
     m_Nam(nam ? nam : new QNetworkAccessManager(this)),
-    m_ServerCert(serverCert)
+    m_ServerCert(serverCert),
+    m_UseTrueUid(useTrueUid)
 {
     m_BaseUrlHttp.setScheme("http");
     m_BaseUrlHttps.setScheme("https");
@@ -34,9 +43,8 @@ NvHTTP::NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert
 }
 
 NvHTTP::NvHTTP(NvComputer* computer, QNetworkAccessManager* nam) :
-    NvHTTP(computer->activeAddress, computer->activeHttpsPort, computer->serverCert, nam)
+    NvHTTP(computer->activeAddress, computer->activeHttpsPort, computer->serverCert, !computer->isNvidiaServerSoftware, nam)
 {
-
 }
 
 void NvHTTP::setServerCert(QSslCertificate serverCert)
@@ -59,6 +67,11 @@ void NvHTTP::setAddress(NvAddress address)
 void NvHTTP::setHttpsPort(uint16_t port)
 {
     m_BaseUrlHttps.setPort(port);
+}
+
+void NvHTTP::setTrueUid(bool useTrueUid)
+{
+    m_UseTrueUid = useTrueUid;
 }
 
 NvAddress NvHTTP::address()
@@ -109,7 +122,7 @@ NvHTTP::getCurrentGame(QString serverInfo)
     // has the semantics that its name would indicate. To contain the effects of this change as much
     // as possible, we'll force the current game to zero if the server isn't in a streaming session.
     QString serverState = getXmlString(serverInfo, "state");
-    if (serverState != nullptr && serverState.endsWith("_SERVER_BUSY"))
+    if (serverState.endsWith("_SERVER_BUSY"))
     {
         return getXmlString(serverInfo, "currentgame").toInt();
     }
@@ -185,6 +198,126 @@ NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
     return serverInfo;
 }
 
+// PyroWave Test (7.0.0): verbatim from Nonary's tree at f96b0524.
+PyroWaveLink::Result NvHTTP::probePyroWaveUdp(int kbps, int packetSize, const std::atomic<bool>& cancelled,
+                                           bool useHandshake, int burstFps, int paceKbps)
+{
+    if (m_ServerCert.isNull() || httpsPort() == 0 || kbps < 5000 || kbps > 3000000 ||
+        packetSize < 256 || packetSize > 1392 ||
+        (burstFps && (burstFps < 10 || burstFps > 500 || paceKbps < kbps || paceKbps > 9999999))) {
+        throw std::runtime_error("Invalid or unauthenticated PyroWave UDP probe");
+    }
+    QUdpSocket socket;
+    const QHostAddress host = PyroWaveUdp::bindReceiver(socket, m_BaseUrlHttps.host(), cancelled);
+    QUrl probeUrl = m_BaseUrlHttps;
+    probeUrl.setHost(host.toString());
+    socket.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 8 * 1024 * 1024);
+    const QByteArray token = QUuid::createUuid().toRfc4122().toHex();
+    PyroWaveUdp::ProbeHandshake handshake(socket, host, token, cancelled);
+    PyroWaveLink::Result result;
+    result.requestedKbps = kbps;
+    result.expected = uint64_t(kbps) * PyroWaveLink::durationMs / (8 * (packetSize + 134));
+    std::vector<int64_t> arrivals(result.expected, -1);
+    std::vector<double> readDelays;
+    readDelays.reserve(result.expected);
+    PyroWaveUdp::ReceiverTiming timing(socket);
+    result.kernelArrivalTimestamps = timing.usesKernelTimestamps();
+    bool missingTimestamp = false;
+    quint64 authenticatedPackets = 0;
+    const auto receive = [&] {
+        char packet[2048];
+        // Bound a callback so HTTP completion/timeouts cannot starve if other
+        // traffic arrives continuously. Cancellation still drains without grading.
+        for (int count = 0; count < 4096 && socket.hasPendingDatagrams(); ++count) {
+            QHostAddress source;
+            quint16 sourcePort;
+            qint64 arrivalUs;
+            const auto bytes = timing.readDatagram(packet, sizeof(packet), &source, arrivalUs, &sourcePort);
+            if (bytes < 0) break;
+            if (bytes != packetSize + 48 ||
+                (useHandshake ? !handshake.acceptsSource(source, sourcePort) : source != host) ||
+                memcmp(packet, token.constData(), 32) != 0 || cancelled.load()) continue;
+            handshake.receivedPacket();
+            ++authenticatedPackets;
+            const auto seq = qFromBigEndian<quint32>(reinterpret_cast<const uchar*>(packet + 32));
+            if (seq < arrivals.size() && arrivals[seq] < 0) {
+                if (arrivalUs < 0) { missingTimestamp = true; continue; }
+                arrivals[seq] = arrivalUs;
+                readDelays.push_back(timing.lastReadDelayUs() / 1000.0);
+            }
+        }
+    };
+    connect(&socket, &QUdpSocket::readyRead, &socket, receive);
+    QTimer poll;
+    connect(&poll, &QTimer::timeout, &socket, receive);
+    poll.start(1);
+    // ReadyRead continues draining UDP inside openConnection's event loop while
+    // the host sends; the reliable response gives the count including lost tails.
+    const std::function<QString(QNetworkReply*)> receiveHeaders = useHandshake ?
+        std::function<QString(QNetworkReply*)>([&](QNetworkReply* response) {
+            handshake.start(response->rawHeader("X-PyroWave-Udp-Port"));
+            return handshake.errorString();
+        }) : std::function<QString(QNetworkReply*)>();
+    QNetworkReply* networkReply;
+    try {
+        networkReply = openConnection(probeUrl, "pyrowave-udp-probe",
+            (QString("kbps=%1&port=%2&packetsize=%3&token=%4") + (useHandshake ? "&handshake=1" : "") +
+             (burstFps ? QString("&fps=%1&pacekbps=%2").arg(burstFps).arg(paceKbps) : QString()))
+                .arg(kbps).arg(socket.localPort()).arg(packetSize).arg(QString::fromLatin1(token)),
+            6000, NVLL_ERROR, receiveHeaders);
+    }
+    catch (const QtNetworkReplyException& error) {
+        if (error.getError() != QNetworkReply::TimeoutError || cancelled.load()) throw;
+        const QString detail = useHandshake ? handshake.timeoutDescription(authenticatedPackets) :
+            tr("Legacy probe to %1, receiver port %2, authenticated packets %3")
+                .arg(host.toString()).arg(socket.localPort()).arg(authenticatedPackets);
+        const QString message = tr("PyroWave UDP test timed out after 6000 ms: %1. No bandwidth recommendation is available.").arg(detail);
+        qWarning().noquote() << message;
+        throw QtNetworkReplyException(QNetworkReply::TimeoutError, message);
+    }
+    const QString reply = QString::fromUtf8(networkReply->readAll());
+    delete networkReply;
+    if (useHandshake && !handshake.started()) {
+        throw std::runtime_error("Update Vibeshine to support the PyroWave UDP handshake");
+    }
+    if (!handshake.errorString().isEmpty()) throw std::runtime_error(handshake.errorString().toStdString());
+    verifyResponseStatus(reply);
+    bool validExpected = false, validSent = false, validElapsed = false;
+    const auto expected = getXmlString(reply, "expected").toUInt(&validExpected);
+    result.sent = getXmlString(reply, "sent").toUInt(&validSent);
+    result.senderMs = getXmlString(reply, "elapsedMs").toDouble(&validElapsed);
+    if (!validExpected || expected != result.expected || !validSent || result.sent > expected ||
+        !validElapsed || !std::isfinite(result.senderMs)) {
+        throw std::runtime_error("Invalid PyroWave UDP probe result");
+    }
+    // Optional host send diagnostics; older hosts omit them.
+    bool validRetries = false, validSendError = false;
+    const auto retries = getXmlString(reply, "sendRetries").toUInt(&validRetries);
+    const auto sendError = getXmlString(reply, "lastSendError").toInt(&validSendError);
+    if (validRetries) result.hostSendRetries = retries;
+    if (validSendError) result.hostLastSendError = sendError;
+    // Allow a bounded reordered tail; its delay is still scored against the
+    // sender schedule, never forgiven as good throughput.
+    QEventLoop drain;
+    QTimer::singleShot(100, &drain, &QEventLoop::quit);
+    drain.exec();
+    receive();
+    if (missingTimestamp) {
+        throw std::runtime_error("PyroWave UDP packets arrived without valid kernel timestamps; calibration cannot grade delivery timing");
+    }
+    // Burst-v1 uses this exact wire charge for its 1 ms groups. Keep the
+    // final group's holes visible even when its last packet arrived.
+    const int burstWireBytes = packetSize + 48 + 8 +
+        (host.protocol() == QAbstractSocket::IPv6Protocol ? 40 : 20) + 38;
+    const uint32_t burstGroupPackets = (std::max)(1, paceKbps / 8 / burstWireBytes);
+    PyroWaveLink::summarize(result, arrivals, burstFps, burstGroupPackets);
+    if (!readDelays.empty()) {
+        std::sort(readDelays.begin(), readDelays.end());
+        result.receiverReadDelayP99Ms = readDelays[(readDelays.size() - 1) * 99 / 100];
+    }
+    return result;
+}
+
 void
 NvHTTP::startApp(QString verb,
                  bool isGfe,
@@ -194,6 +327,7 @@ NvHTTP::startApp(QString verb,
                  bool localAudio,
                  int gamepadMask,
                  bool persistGameControllersOnDisconnect,
+                 bool clientVrrRequested,
                  QString& rtspSessionUrl,
                  bool& virtualDisplayReady)
 {
@@ -224,6 +358,11 @@ NvHTTP::startApp(QString verb,
                                    "&remoteControllersBitmap="+QString::number(gamepadMask)+
                                    "&gcmap="+QString::number(gamepadMask)+
                                    "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
+                                   // Tells VRR-aware hosts that this client paces playback from
+                                   // RTP timestamps, so they can capture with precise frame timing
+                                   // (Vibeshine: 1000 Hz virtual display in its Automatic mode).
+                                   // Other hosts ignore unknown launch parameters.
+                                   (clientVrrRequested ? "&clientVrrRequested=1" : "")+
                                    LiGetLaunchUrlQueryParameters(),
                                    LAUNCH_TIMEOUT_MS);
 
@@ -276,14 +415,16 @@ NvHTTP::getDisplayModeList(QString serverInfo)
             if (name == QString("DisplayMode")) {
                 modes.append(NvDisplayMode());
             }
-            else if (name == QString("Width")) {
-                modes.last().width = xmlReader.readElementText().toInt();
-            }
-            else if (name == QString("Height")) {
-                modes.last().height = xmlReader.readElementText().toInt();
-            }
-            else if (name == QString("RefreshRate")) {
-                modes.last().refreshRate = xmlReader.readElementText().toInt();
+            else if (!modes.isEmpty()) {
+                if (name == QString("Width")) {
+                    modes.last().width = xmlReader.readElementText().toInt();
+                }
+                else if (name == QString("Height")) {
+                    modes.last().height = xmlReader.readElementText().toInt();
+                }
+                else if (name == QString("RefreshRate")) {
+                    modes.last().refreshRate = xmlReader.readElementText().toInt();
+                }
             }
         }
     }
@@ -314,18 +455,42 @@ NvHTTP::getAppList()
                 }
                 apps.append(NvApp());
             }
-            else if (name == QString("AppTitle")) {
-                apps.last().name = xmlReader.readElementText();
+            else if (!apps.isEmpty()) {
+                if (name == QString("AppTitle")) {
+                    // If an app has no name, Sunshine may send us <AppTitle/>,
+                    // which readElementText() returns as a null QString.
+                    // We want to treat this as an empty QString instead, so we
+                    // will explicitly convert it. An empty string will satisfy
+                    // NvApp's isInitialized() check.
+                    QString title = xmlReader.readElementText();
+                    if (title.isNull()) {
+                        title = "";
+                    }
+                    apps.last().name = title;
+                }
+                else if (name == QString("ID")) {
+                    apps.last().id = xmlReader.readElementText().toInt();
+                }
+                else if (name == QString("UUID")) {
+                    apps.last().uuid = xmlReader.readElementText();
+                }
+                else if (name == QString("IsHdrSupported")) {
+                    apps.last().hdrSupported = xmlReader.readElementText() == "1";
+                }
+                else if (name == QString("IsAppCollectorGame")) {
+                    apps.last().isAppCollectorGame = xmlReader.readElementText() == "1";
+                }
             }
-            else if (name == QString("ID")) {
-                apps.last().id = xmlReader.readElementText().toInt();
-            }
-            else if (name == QString("IsHdrSupported")) {
-                apps.last().hdrSupported = xmlReader.readElementText() == "1";
-            }
-            else if (name == QString("IsAppCollectorGame")) {
-                apps.last().isAppCollectorGame = xmlReader.readElementText() == "1";
-            }
+        }
+    }
+
+    // Vibeshine / Vibepollo 2.0 pad their control titles with leading spaces so they sort
+    // first in a client that alphabetises the list. We sort and group those ourselves, so the
+    // padding would only show up as a crooked label. Ordinary apps keep their name untouched:
+    // it is the key play time and the "last played" record are stored under.
+    for (NvApp& app : apps) {
+        if (hostControlKind(app.id, app.uuid, app.name) != HostControl::None) {
+            app.name = app.name.trimmed();
         }
     }
 
@@ -390,13 +555,7 @@ QByteArray
 NvHTTP::getXmlStringFromHex(QString xml,
                             QString tagName)
 {
-    QString str = getXmlString(xml, tagName);
-    if (str == nullptr)
-    {
-        return nullptr;
-    }
-
-    return QByteArray::fromHex(str.toUtf8());
+    return QByteArray::fromHex(getXmlString(xml, tagName).toUtf8());
 }
 
 QString
@@ -418,7 +577,7 @@ NvHTTP::getXmlString(QString xml,
         }
     }
 
-    return nullptr;
+    return QString();
 }
 
 void NvHTTP::handleSslErrors(QNetworkReply* reply, const QList<QSslError>& errors)
@@ -472,8 +631,12 @@ NvHTTP::openConnection(QUrl baseUrl,
                        QString command,
                        QString arguments,
                        int timeoutMs,
-                       NvLogLevel logLevel)
+                       NvLogLevel logLevel,
+                       const std::function<QString(QNetworkReply*)>& receiveHeaders)
 {
+    // The receiveHeaders hook and the "pyrowave-udp-probe" branches below are the PyroWave Test's
+    // (7.0.0), as in Nonary's tree at f96b0524. Every other request runs exactly as before.
+
     // Port must be set
     Q_ASSERT(baseUrl.port(0) != 0);
 
@@ -481,11 +644,9 @@ NvHTTP::openConnection(QUrl baseUrl,
     QUrl url(baseUrl);
     url.setPath("/" + command);
 
-    // Use a common UID for Moonlight clients to allow them to quit
-    // games for each other (otherwise GFE gets screwed up and it requires
-    // manual intervention to solve).
-    url.setQuery("uniqueid=0123456789ABCDEF&uuid=" +
-                 QUuid::createUuid().toRfc4122().toHex() +
+    // Use a placeholder UID for GFE allow them to quit games for each other.
+    url.setQuery("uniqueid=" + (m_UseTrueUid ? IdentityManager::get()->getUniqueId() : "0123456789ABCDEF") +
+                 "&uuid=" + QUuid::createUuid().toRfc4122().toHex() +
                  ((arguments != nullptr) ? ("&" + arguments) : ""));
 
     QNetworkRequest request(url);
@@ -510,6 +671,23 @@ NvHTTP::openConnection(QUrl baseUrl,
 
     // Run the request with a timeout if requested
     QEventLoop loop;
+    QString headerError;
+    bool completeProbeBody = false;
+    if (command == "pyrowave-udp-probe") {
+        connect(reply, &QNetworkReply::readyRead, &loop, [&] {
+            completeProbeBody = PyroWaveUdp::completeCloseDelimitedResponse(*reply);
+            if (completeProbeBody) loop.quit();
+        });
+    }
+    if (receiveHeaders) {
+        connect(reply, &QNetworkReply::metaDataChanged, &loop, [&] {
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status >= 200 && status < 300) {
+                headerError = receiveHeaders(reply);
+                if (!headerError.isEmpty()) reply->abort();
+            }
+        });
+    }
     connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
     if (timeoutMs) {
@@ -521,10 +699,18 @@ NvHTTP::openConnection(QUrl baseUrl,
     loop.exec(QEventLoop::ExcludeUserInputEvents);
 
     // Abort the request if it timed out
-    if (!reply->isFinished())
+    if (!reply->isFinished() && !completeProbeBody)
     {
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
             qWarning() << "Aborting timed out request for" << url.toString();
+            if (command == "pyrowave-udp-probe") {
+                qWarning() << "PyroWave probe HTTP progress: status"
+                           << reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()
+                           << "body bytes" << reply->bytesAvailable()
+                           << "content length" << reply->rawHeader("Content-Length")
+                           << "transfer encoding" << reply->rawHeader("Transfer-Encoding")
+                           << "connection" << reply->rawHeader("Connection");
+            }
         }
         reply->abort();
     }
@@ -535,9 +721,29 @@ NvHTTP::openConnection(QUrl baseUrl,
 #endif
     disconnect(sslErrorsConnection);
 
+    if (!headerError.isEmpty()) {
+        delete reply;
+        throw std::runtime_error(headerError.toStdString());
+    }
+
     // Handle error
     if (reply->error() != QNetworkReply::NoError)
     {
+        // This authenticated endpoint returns a plain-text explanation for
+        // rejected tests (for example, when a streaming session is active).
+        // Preserve it instead of Qt's generic "Bad Request" error/URL.
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (command == "pyrowave-udp-probe" && httpStatus >= 400) {
+            QString reason = QString::fromUtf8(reply->read(1024)).trimmed();
+            if (reason.isEmpty()) {
+                reason = tr("The host rejected the bandwidth test (HTTP %1).").arg(httpStatus);
+            }
+            qWarning() << "PyroWave UDP test rejected:" << httpStatus << reason;
+            GfeHttpResponseException exception(httpStatus,
+                tr("PyroWave UDP test: %1").arg(reason));
+            delete reply;
+            throw exception;
+        }
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
             qWarning() << command << "request failed with error:" << reply->error();
         }
@@ -561,5 +767,8 @@ NvHTTP::openConnection(QUrl baseUrl,
         }
     }
 
+    // A complete close-delimited probe body may precede HTTP EOF on older
+    // handshake hosts. The caller reads/validates it and deletes the reply,
+    // closing that connection; all ordinary requests still require finished().
     return reply;
 }

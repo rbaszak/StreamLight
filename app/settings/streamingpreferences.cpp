@@ -1,4 +1,5 @@
 #include "streamingpreferences.h"
+#include "streaming/video/pyrowave/pyrowavebitrate.h"
 #include "utils.h"
 
 #include <QSettings>
@@ -12,11 +13,16 @@
 #define SER_HEIGHT "height"
 #define SER_FPS "fps"
 #define SER_BITRATE "bitrate"
-#define SER_UNLOCK_BITRATE "unlockbitrate"
+// "unlockbitrate" (Unlock bitrate limit) was removed in 6.4.0: the ceiling is always the unlocked
+// one now. The key stays in old registries, unread.
 #define SER_AUTOADJUSTBITRATE "autoadjustbitrate"
 #define SER_FULLSCREEN "fullscreen"
 #define SER_VSYNC "vsync"
 #define SER_FRACTIONALVSYNC "fractionalvsync"
+#define SER_ENABLEVRR "enablevrr"
+#define SER_FPSBEFOREVRR "fpsbeforevrr"
+#define SER_VRRLATENCYMODE "vrrlatencymode"
+#define SER_SMOOTHVRRFRAMETIMING "smoothvrrframetiming"
 #define SER_GAMEOPTS "gameopts"
 #define SER_HOSTAUDIO "hostaudio"
 #define SER_MULTICONT "multicontroller"
@@ -44,13 +50,15 @@
 #define SER_AUTORECONNECTNOVIDEO "autoreconnectnovideo"
 #define SER_MATCHHOSTLINKSPEED "matchhostlinkspeed"
 #define SER_WAITFORGAME "waitforgame"
+#define SER_CLIPBOARDSYNC "clipboardsync"
 #define SER_SHOWPERFOVERLAY "showperfoverlay"
 #define SER_OVERLAYMODE "overlaymode"
 #define SER_OVERLAYPOSITION "overlayposition"
-#define SER_OVERLAYTEXTCOLOR "overlaytextcolor"
+#define SER_OVERLAYLAYOUT "overlaylayout"
 #define SER_OVERLAYFONTSIZE "overlayfontsize"
 #define SER_OVERLAYTRANSPARENCY "overlaytransparency"
 #define SER_OVERLAYITEMS "overlayitems"
+#define SER_OVERLAYBARITEMS "overlaybaritems"
 #define SER_SWAPMOUSEBUTTONS "swapmousebuttons"
 #define SER_MUTEONFOCUSLOSS "muteonfocusloss"
 #define SER_BACKGROUNDGAMEPAD "backgroundgamepad"
@@ -58,10 +66,10 @@
 #define SER_SWAPFACEBUTTONS "swapfacebuttons"
 #define SER_CAPTURESYSKEYS "capturesyskeys"
 #define SER_KEEPAWAKE "keepawake"
-#define SER_HUESYNC "huesync"
 #define SER_HIDEHOSTIPS "hidehostips"
 #define SER_TAILSCALE_AUTOSTART "tailscaleautostart"
 #define SER_GLYPHSET "glyphset"
+#define SER_INPUTPROMPTS "inputprompts"
 #define SER_CLOCKFORMAT "clockformat"
 #define SER_DATEFORMAT "dateformat"
 #define CURRENT_DEFAULT_VER 2
@@ -124,7 +132,6 @@ StreamingPreferences* StreamingPreferences::clone(QObject* parent) const
     p->height = height;
     p->fps = fps;
     p->bitrateKbps = bitrateKbps;
-    p->unlockBitrate = unlockBitrate;
     p->autoAdjustBitrate = autoAdjustBitrate;
     p->enableVsync = enableVsync;
     p->fractionalVsync = fractionalVsync;
@@ -144,19 +151,20 @@ StreamingPreferences* StreamingPreferences::clone(QObject* parent) const
     p->autoReconnectNoVideo = autoReconnectNoVideo;
     p->matchHostLinkSpeed = matchHostLinkSpeed;
     p->waitForGameOnScreen = waitForGameOnScreen;
+    p->clipboardSync = clipboardSync;
     p->showPerfOverlay = showPerfOverlay;
     p->overlayPosition = overlayPosition;
-    p->overlayTextColor = overlayTextColor;
+    p->overlayLayout = overlayLayout;
     p->overlayFontSize = overlayFontSize;
     p->overlayTransparency = overlayTransparency;
     p->overlayItems = overlayItems;
+    p->overlayBarItems = overlayBarItems;
     p->swapMouseButtons = swapMouseButtons;
     p->muteOnFocusLoss = muteOnFocusLoss;
     p->backgroundGamepad = backgroundGamepad;
     p->reverseScrollDirection = reverseScrollDirection;
     p->swapFaceButtons = swapFaceButtons;
     p->keepAwake = keepAwake;
-    p->hueSyncIntegration = hueSyncIntegration;
     p->hideHostIps = hideHostIps;
     p->tailscaleAutoStart = tailscaleAutoStart;
     p->packetSize = packetSize;
@@ -170,6 +178,7 @@ StreamingPreferences* StreamingPreferences::clone(QObject* parent) const
     p->uiDisplayMode = uiDisplayMode;
     p->captureSysKeysMode = captureSysKeysMode;
     p->glyphSet = glyphSet;
+    p->inputPrompts = inputPrompts;
     p->clockFormat = clockFormat;
     p->dateFormat = dateFormat;
 
@@ -202,13 +211,23 @@ void StreamingPreferences::reload()
     fps = settings.value(SER_FPS, 60).toInt();
     enableYUV444 = settings.value(SER_YUV444, false).toBool();
     bitrateKbps = settings.value(SER_BITRATE, getDefaultBitrate(width, height, fps, enableYUV444)).toInt();
-    unlockBitrate = settings.value(SER_UNLOCK_BITRATE, false).toBool();
     autoAdjustBitrate = settings.value(SER_AUTOADJUSTBITRATE, true).toBool();
     enableVsync = settings.value(SER_VSYNC, true).toBool();
     // ⚠️ Defaults OFF and must stay that way while this is an experiment: it changes how
     // every frame reaches the screen, and the arrangement it resembles cost three
     // releases the last time it was on by default.
     fractionalVsync = settings.value(SER_FRACTIONALVSYNC, false).toBool();
+    enableVrr = settings.value(SER_ENABLEVRR, false).toBool();
+    fpsBeforeVrr = settings.value(SER_FPSBEFOREVRR, 0).toInt();
+    vrrLatencyMode = VLM_BALANCED;
+    if (settings.contains(SER_VRRLATENCYMODE)) {
+        bool validMode = false;
+        const int savedMode = settings.value(SER_VRRLATENCYMODE).toInt(&validMode);
+        if (validMode && savedMode >= VLM_SMOOTH && savedMode <= VLM_LOW_LATENCY) {
+            vrrLatencyMode = savedMode;
+        }
+    }
+    smoothVrrFrameTiming = settings.value(SER_SMOOTHVRRFRAMETIMING, true).toBool();
     gameOptimizations = settings.value(SER_GAMEOPTS, true).toBool();
     playAudioOnHost = settings.value(SER_HOSTAUDIO, false).toBool();
     multiController = settings.value(SER_MULTICONT, true).toBool();
@@ -269,6 +288,7 @@ void StreamingPreferences::reload()
     // screen is the opt-in, because it is the answer to a problem not everyone has — and a
     // title that opens its own launcher never satisfies it at all.
     waitForGameOnScreen = settings.value(SER_WAITFORGAME, false).toBool();
+    clipboardSync = settings.value(SER_CLIPBOARDSYNC, false).toBool();
     // ── Performance overlay ──────────────────────────────────────────────────
     // On/off migrates through two older shapes: the 4-state profile of 4.x/5.0.0
     // (anything but Off meant on) and, before that, a plain boolean. Neither is
@@ -288,17 +308,19 @@ void StreamingPreferences::reload()
                           ? OverlayPosition::OVP_TOP_RIGHT
                           : OverlayPosition::OVP_TOP_LEFT;
     }
-    overlayTextColor = static_cast<OverlayTextColor>(settings.value(SER_OVERLAYTEXTCOLOR,
-                                       static_cast<int>(OverlayTextColor::OTC_WHITE)).toInt());
+    overlayLayout = (settings.value(SER_OVERLAYLAYOUT, static_cast<int>(OverlayLayout::OVL_CARD)).toInt()
+                     == static_cast<int>(OverlayLayout::OVL_BAR))
+                    ? OverlayLayout::OVL_BAR
+                    : OverlayLayout::OVL_CARD;
     overlayFontSize = static_cast<OverlayFontSize>(settings.value(SER_OVERLAYFONTSIZE,
                                        static_cast<int>(OverlayFontSize::OFS_MEDIUM)).toInt());
     // 0 = the box as every build so far has drawn it. The card colour already carries
     // a little transparency of its own; this is what the user adds on top.
     overlayTransparency = settings.value(SER_OVERLAYTRANSPARENCY, 0).toInt();
-    // The set the old "Default" profile drew, so an upgrade shows what it used to.
-    overlayItems = settings.value(SER_OVERLAYITEMS,
-                                  OI_VIDEO | OI_BITRATE | OI_NET_DROPS | OI_JITTER_DROPS |
-                                  OI_LATENCY | OI_DECODE_TIME | OI_HOST_METRICS).toInt();
+    // The Default preset, the bar's too since 8.3.0. ⚠️ A mask saved by an older build is
+    // left alone: the card's old Default (Video, Bitrate, both drops, Latency, Decode, Host
+    // metrics) now shows as Custom, with nothing taken away from it.
+    overlayItems = settings.value(SER_OVERLAYITEMS, OI_DEFAULT).toInt();
     // ⚠️ Strip the two retired bits, or a mask saved by an older build carries bits no
     // item answers to any more — and a Full chosen there would no longer equal OI_ALL,
     // so the Overlay tab would report Custom to everyone who had picked Full. Bit 11 was
@@ -306,6 +328,10 @@ void StreamingPreferences::reload()
     // Clearing them first makes the Full case fall out on its own, so there is nothing
     // else to special-case.
     overlayItems &= ~((1 << 11) | (1 << 13));
+    // The bar's own lines (8.3.0): its Minimal and Full are not the card's, so neither is its
+    // choice. Starts on the shared Default, the five figures of issue #47.
+    overlayBarItems = settings.value(SER_OVERLAYBARITEMS, OI_DEFAULT).toInt();
+    overlayBarItems &= ~((1 << 11) | (1 << 13));
     packetSize = settings.value(SER_PACKETSIZE, 0).toInt();
     swapMouseButtons = settings.value(SER_SWAPMOUSEBUTTONS, false).toBool();
     muteOnFocusLoss = settings.value(SER_MUTEONFOCUSLOSS, false).toBool();
@@ -313,7 +339,6 @@ void StreamingPreferences::reload()
     reverseScrollDirection = settings.value(SER_REVERSESCROLL, false).toBool();
     swapFaceButtons = settings.value(SER_SWAPFACEBUTTONS, false).toBool();
     keepAwake = settings.value(SER_KEEPAWAKE, true).toBool();
-    hueSyncIntegration = settings.value(SER_HUESYNC, false).toBool();
     hideHostIps = settings.value(SER_HIDEHOSTIPS, false).toBool();
     tailscaleAutoStart = settings.value(SER_TAILSCALE_AUTOSTART, false).toBool();
     enableHdr = settings.value(SER_HDR, false).toBool();
@@ -321,6 +346,8 @@ void StreamingPreferences::reload()
                                                          static_cast<int>(CaptureSysKeysMode::CSK_OFF)).toInt());
     glyphSet = static_cast<GlyphSet>(settings.value(SER_GLYPHSET,
                                                     static_cast<int>(GlyphSet::GS_AUTO)).toInt());
+    inputPrompts = static_cast<InputPrompts>(settings.value(SER_INPUTPROMPTS,
+                                                            static_cast<int>(InputPrompts::IP_AUTO)).toInt());
     clockFormat = static_cast<ClockFormat>(settings.value(SER_CLOCKFORMAT,
                                                     static_cast<int>(ClockFormat::CF_24H)).toInt());
     dateFormat = static_cast<DateFormat>(settings.value(SER_DATEFORMAT,
@@ -371,10 +398,13 @@ void StreamingPreferences::save()
     settings.setValue(SER_HEIGHT, height);
     settings.setValue(SER_FPS, fps);
     settings.setValue(SER_BITRATE, bitrateKbps);
-    settings.setValue(SER_UNLOCK_BITRATE, unlockBitrate);
     settings.setValue(SER_AUTOADJUSTBITRATE, autoAdjustBitrate);
     settings.setValue(SER_VSYNC, enableVsync);
     settings.setValue(SER_FRACTIONALVSYNC, fractionalVsync);
+    settings.setValue(SER_ENABLEVRR, enableVrr);
+    settings.setValue(SER_FPSBEFOREVRR, fpsBeforeVrr);
+    settings.setValue(SER_VRRLATENCYMODE, vrrLatencyMode);
+    settings.setValue(SER_SMOOTHVRRFRAMETIMING, smoothVrrFrameTiming);
     settings.setValue(SER_GAMEOPTS, gameOptimizations);
     settings.setValue(SER_HOSTAUDIO, playAudioOnHost);
     settings.setValue(SER_MULTICONT, multiController);
@@ -392,12 +422,14 @@ void StreamingPreferences::save()
     settings.setValue(SER_AUTORECONNECTNOVIDEO, autoReconnectNoVideo);
     settings.setValue(SER_MATCHHOSTLINKSPEED, matchHostLinkSpeed);
     settings.setValue(SER_WAITFORGAME, waitForGameOnScreen);
+    settings.setValue(SER_CLIPBOARDSYNC, clipboardSync);
     settings.setValue(SER_SHOWPERFOVERLAY, showPerfOverlay);
     settings.setValue(SER_OVERLAYPOSITION, static_cast<int>(overlayPosition));
-    settings.setValue(SER_OVERLAYTEXTCOLOR, static_cast<int>(overlayTextColor));
+    settings.setValue(SER_OVERLAYLAYOUT, static_cast<int>(overlayLayout));
     settings.setValue(SER_OVERLAYFONTSIZE, static_cast<int>(overlayFontSize));
     settings.setValue(SER_OVERLAYTRANSPARENCY, overlayTransparency);
     settings.setValue(SER_OVERLAYITEMS, overlayItems);
+    settings.setValue(SER_OVERLAYBARITEMS, overlayBarItems);
     // ⚠️ Removed, not left alone: reload() prefers the old key when it is present, so a
     // stale one would keep overriding the new setting on every launch and the on/off
     // switch would look like it never took. Dropping it retires the migration for good.
@@ -417,45 +449,40 @@ void StreamingPreferences::save()
     settings.setValue(SER_SWAPFACEBUTTONS, swapFaceButtons);
     settings.setValue(SER_CAPTURESYSKEYS, captureSysKeysMode);
     settings.setValue(SER_KEEPAWAKE, keepAwake);
-    settings.setValue(SER_HUESYNC, hueSyncIntegration);
     settings.setValue(SER_HIDEHOSTIPS, hideHostIps);
     settings.setValue(SER_TAILSCALE_AUTOSTART, tailscaleAutoStart);
     settings.setValue(SER_GLYPHSET, static_cast<int>(glyphSet));
+    settings.setValue(SER_INPUTPROMPTS, static_cast<int>(inputPrompts));
     settings.setValue(SER_CLOCKFORMAT, static_cast<int>(clockFormat));
     settings.setValue(SER_DATEFORMAT, static_cast<int>(dateFormat));
 }
 
-QColor StreamingPreferences::overlayTextColorValue() const
-{
-    switch (overlayTextColor) {
-    case OTC_GREEN:  return QColor(0x3B, 0xFF, 0x6E);
-    case OTC_YELLOW: return QColor(0xFF, 0xE1, 0x4D);
-    case OTC_CYAN:   return QColor(0x4D, 0xE3, 0xFF);
-    case OTC_ORANGE: return QColor(0xFF, 0x9A, 0x3C);
-    case OTC_WHITE:
-    default:         return QColor(0xFF, 0xFF, 0xFF);
-    }
-}
-
-int StreamingPreferences::overlayFontPixelSize() const
-{
-    switch (overlayFontSize) {
-    case OFS_SMALL: return 16;
-    case OFS_LARGE: return 25;
-    case OFS_MEDIUM:
-    default:        return 20;
-    }
-}
-
 QColor StreamingPreferences::overlayBoxColorValue() const
 {
-    // The card colour every build so far has drawn, with the user's transparency applied
-    // on top of the 6% the design already carried. Clamped rather than trusted: the value
-    // comes out of QSettings and a hand-edited registry is not a reason to produce an
-    // invalid alpha.
+    // The app's card colour (8.3.0; #18181a before), with the user's transparency applied on
+    // top of the 8% the design already carries. Clamped rather than trusted: the value comes
+    // out of QSettings and a hand-edited registry is not a reason to produce an invalid alpha.
     const int t = qBound(0, overlayTransparency, 95);
-    const int alpha = qRound(0xF0 * (100 - t) / 100.0);
-    return QColor(0x18, 0x18, 0x1A, alpha);
+    const int alpha = qRound(0xEB * (100 - t) / 100.0);
+    return QColor(0x0F, 0x15, 0x19, alpha);
+}
+
+qreal StreamingPreferences::overlaySizeFactor() const
+{
+    switch (overlayFontSize) {
+    case OFS_SMALL: return 0.85;
+    case OFS_LARGE: return 1.2;
+    case OFS_MEDIUM:
+    default:        return 1.0;
+    }
+}
+
+int StreamingPreferences::getMaxBitrate(int videoCodecConfig)
+{
+    if (videoCodecConfig == VCC_FORCE_PYROWAVE) {
+        return 3000000;
+    }
+    return 500000;
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)
@@ -512,4 +539,10 @@ int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool
     }
 
     return qRound(resolutionFactor * frameRateFactor) * 1000;
+}
+
+int StreamingPreferences::getDefaultPyroWaveBitrate(int width, int height, int fps, bool yuv444, bool hdr)
+{
+    // Match the author recommendation shown by calibration without running it.
+    return pyroWaveRecommendedKbps(width, height, fps, yuv444, hdr);
 }

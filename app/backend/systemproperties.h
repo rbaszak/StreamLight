@@ -24,6 +24,7 @@ public:
     Q_PROPERTY(bool hasDesktopEnvironment MEMBER hasDesktopEnvironment CONSTANT)
     Q_PROPERTY(bool hasBrowser MEMBER hasBrowser CONSTANT)
     Q_PROPERTY(bool hasDiscordIntegration MEMBER hasDiscordIntegration CONSTANT)
+    Q_PROPERTY(bool hasPyroWave MEMBER hasPyroWave CONSTANT)
     Q_PROPERTY(bool usesMaterial3Theme MEMBER usesMaterial3Theme CONSTANT)
     Q_PROPERTY(QString versionString MEMBER versionString CONSTANT)
 
@@ -80,6 +81,26 @@ public:
      */
     Q_INVOKABLE QVariantMap videoOptions();
 
+    /**
+     * The VRR stream rate recommended for the client display, and the refresh it was
+     * derived from: { fps, refreshHz }, or an empty map when no display reports a
+     * usable rate. Settings shows it as a subline under Frame rate when VRR is on.
+     *
+     * ⚠️ Advisory only. It never rewrites the saved frame rate, and the FPS strip is
+     * still built from VideoOptions — §73.4.1 decided against a second, VRR-flavoured
+     * list that reorders itself when a switch is flipped. The arithmetic is
+     * VrrRatePolicy's, so this and the pacing gate cannot drift apart.
+     */
+    Q_INVOKABLE QVariantMap vrrRecommendation();
+
+    /**
+     * The changelog of the major release this build belongs to (7.0.0): every entry from X.0.0
+     * up to the running version, newest first, parsed from the changelog.txt embedded in the
+     * resources. Each entry is { version, name, date, intro, sections: [{ title, items:
+     * [{ lead, text }] }] } — a bullet's lead is the part before its em dash. About shows it.
+     */
+    Q_INVOKABLE QVariantList changelogForCurrentMajor() const;
+
     Q_INVOKABLE void startAsyncLoad();
     Q_INVOKABLE void waitForAsyncLoad();
     Q_INVOKABLE void refreshDisplays();
@@ -91,9 +112,26 @@ public:
 
     // Powers off THIS (client) PC. Used by the Power dialog's "Client" / "Both"
     // targets. Windows-only; a no-op on other platforms.
-    // installUpdates: install pending Windows updates before powering off
-    // ("Update and shut down", via InitiateShutdown + SHUTDOWN_INSTALL_UPDATES).
-    Q_INVOKABLE void shutdownClient(bool installUpdates = false);
+    // ⚠️ No "install updates" since 8.8.4: SHUTDOWN_INSTALL_UPDATES never installed the updates
+    // updatesPending() reports (installed, waiting for a restart) — §120. Restart finishes them.
+    Q_INVOKABLE void shutdownClient();
+
+    /*
+     * THIS device's power modes (6.2.0), read from the running system — never from what the
+     * Ally or any particular client is known to have. Same rules as StreamTweak's
+     * HostPowerCapabilities, so both rows of the Power dialog mean the same thing:
+     *   "sleep"     — S1-S3, or Modern Standby (entered by turning the display off)
+     *   "restart", "shutdown" — whenever the user holds SeShutdownPrivilege
+     * No "hibernate", though StreamTweak offers it for the host: see clientPowerModes().
+     * An empty list means the account may not power the machine down at all.
+     */
+    Q_INVOKABLE QStringList clientPowerModes();
+
+    // Carries out one of clientPowerModes(). installUpdates applies to restart only (8.8.4).
+    Q_INVOKABLE void powerClient(const QString& mode, bool installUpdates = false);
+
+    // This machine's name, as the Power dialog labels the "This device" row.
+    Q_INVOKABLE QString clientName();
 
     // True when this (client) PC has a Windows update installed and waiting for a
     // reboot. Read-only registry probe; Windows-only (false elsewhere). Used to hint
@@ -144,6 +182,7 @@ private:
     bool hasDesktopEnvironment;
     bool hasBrowser;
     bool hasDiscordIntegration;
+    bool hasPyroWave;
     QString versionString;
     bool usesMaterial3Theme;
     bool settingsWereReset;

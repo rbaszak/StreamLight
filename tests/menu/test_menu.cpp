@@ -18,58 +18,17 @@ private slots:
     void preferencesPersist() {
         {
             MenuSettings settings;
-            QCOMPARE(settings.soundVolume(), 25);
-            QVERIFY(settings.soundsEnabled());
             QVERIFY(settings.defaultHost().isEmpty());
             settings.setDefaultHost("stable-uuid/");
-            settings.setSoundsEnabled(false);
-            settings.setSoundVolume(50);
         }
         MenuSettings settings;
         QCOMPARE(settings.defaultHost(), QString("stable-uuid/"));
-        QVERIFY(!settings.soundsEnabled());
-        QCOMPARE(settings.soundVolume(), 50);
         settings.setDefaultHost("");
-        settings.setSoundVolume(500);
-        QCOMPARE(settings.soundVolume(), 100);
         MenuSettings reloaded;
         QVERIFY(reloaded.defaultHost().isEmpty());
     }
-    void tonesAreSoftAndBounded() {
-        for (auto tone : {MenuAudio::Navigate, MenuAudio::Confirm, MenuAudio::Back}) {
-            const auto pcm = MenuAudio::samples(tone, 100);
-            QVERIFY(pcm.size() >= 2000 && pcm.size() <= 5100);
-            QVERIFY(qAbs(pcm.front()) < 0.00001f);
-            QVERIFY(qAbs(pcm.back()) < 0.00001f);
-            double energy = 0;
-            for (float value : pcm) {
-                QVERIFY(std::isfinite(value));
-                QVERIFY(qAbs(value) <= 0.18f);
-                energy += value * value;
-            }
-            QVERIFY(energy > 0.1);
-            for (float value : MenuAudio::samples(tone, 0)) QCOMPARE(value, 0.0f);
-        }
-        QVERIFY(MenuAudio::samples(MenuAudio::Confirm, 25) != MenuAudio::samples(MenuAudio::Back, 25));
-    }
-    void audioLifecycle() {
-        QVERIFY(!SDL_WasInit(SDL_INIT_AUDIO));
-        MenuSettings settings;
-        settings.preview(); // Startup/background: no audio device at all.
-        QVERIFY(!SDL_WasInit(SDL_INIT_AUDIO));
-        settings.setActive(true);
-        settings.preview();
-        QVERIFY(SDL_WasInit(SDL_INIT_AUDIO));
-        settings.setActive(false); // Entering stream releases only our audio reference.
-        QVERIFY(!SDL_WasInit(SDL_INIT_AUDIO));
-        settings.setSoundsEnabled(false);
-        settings.setActive(true);
-        settings.preview();
-        QVERIFY(!SDL_WasInit(SDL_INIT_AUDIO));
-    }
     void inputDoesNotGetConsumed() {
         MenuSettings settings;
-        settings.setSoundsEnabled(false);
         settings.setActive(true);
         QQuickWindow window;
         QSignalSpy inputs(&settings, &MenuSettings::userInteraction);
@@ -78,42 +37,6 @@ private slots:
         settings.setActive(false);
         QTest::keyClick(&window, Qt::Key_Return);
         QCOMPARE(inputs.count(), 1);
-    }
-    void mouseClicksRespectDisabledControls() {
-        MenuSettings settings;
-        settings.setActive(true);
-        QQmlEngine engine;
-        QQmlComponent component(&engine);
-        component.setData(R"(
-            import QtQuick
-            import QtQuick.Window
-            Window {
-                id: testWindow
-                width: 100; height: 100; visible: true
-                property bool available: true
-                property int clicks: 0
-                MouseArea {
-                    anchors.fill: parent
-                    enabled: testWindow.available
-                    onClicked: testWindow.clicks++
-                }
-            }
-        )", QUrl());
-        QScopedPointer<QObject> root(component.create());
-        QVERIFY2(root, qPrintable(component.errorString()));
-        auto window = qobject_cast<QQuickWindow*>(root.data());
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, QPoint(50, 50));
-        QCOMPARE(window->property("clicks").toInt(), 1);
-        QVERIFY(SDL_WasInit(SDL_INIT_AUDIO));
-        settings.setActive(false);
-        QVERIFY(!SDL_WasInit(SDL_INIT_AUDIO));
-        settings.setActive(true);
-        window->setProperty("available", false);
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, QPoint(50, 50));
-        QCOMPARE(window->property("clicks").toInt(), 1);
-        QVERIFY(!SDL_WasInit(SDL_INIT_AUDIO));
     }
     void startupHostPolicy() {
         QFile file(QStringLiteral("/src/app/gui/StartupHost.js"));

@@ -50,8 +50,15 @@ win32 {
     }
 
     INCLUDEPATH += $$PWD/../libs/windows/include
-    LIBS += ws2_32.lib winmm.lib dxva2.lib ole32.lib gdi32.lib user32.lib d3d9.lib dwmapi.lib dbghelp.lib iphlpapi.lib
+    # hid.lib and cfgmgr32.lib: DualSense waveform haptics (7.0.0, dualsensehid.cpp, dualsensehaptics.cpp)
+    LIBS += dcomp.lib advapi32.lib ws2_32.lib winmm.lib dxva2.lib ole32.lib gdi32.lib user32.lib d3d9.lib dwmapi.lib dbghelp.lib iphlpapi.lib shell32.lib hid.lib cfgmgr32.lib
+    # taskschd, oleaut32 and secur32: the sign-in task; wtsapi32: is the session locked (8.2.0, backend/signinlaunch.cpp)
+    LIBS += taskschd.lib oleaut32.lib secur32.lib wtsapi32.lib
 }
+# 8.4.0: SettingsScreen.qml, compiled to C++ by qmlcachegen, passed the 65,279 sections a plain
+# COFF object can hold when the TV tab went in (C1128). /bigobj lifts the limit; it changes the
+# object format only, not the code.
+win32-msvc: QMAKE_CXXFLAGS += /bigobj
 macx:!disable-prebuilts {
     INCLUDEPATH += $$PWD/../libs/mac/include $$PWD/../libs/mac/include/SDL2
     LIBS += -L$$PWD/../libs/mac/lib
@@ -59,7 +66,8 @@ macx:!disable-prebuilts {
 
 unix:if(!macx|disable-prebuilts) {
     CONFIG += link_pkgconfig
-    PKGCONFIG += openssl sdl2 SDL2_ttf
+    # No SDL2_ttf since 8.3.0, here as on Windows: the overlays are painted with QPainter.
+    PKGCONFIG += openssl sdl2
 
     # We have our own optimized libopus.a for Steam Link
     if(!config_SL|disable-prebuilts) {
@@ -145,7 +153,9 @@ unix:if(!macx|disable-prebuilts) {
     }
 }
 win32 {
-    LIBS += -llibssl -llibcrypto -lSDL2 -lSDL2_ttf -lavcodec -lavutil -lswscale -lopus -ldxgi -ld3d11 -llibplacebo
+    # No SDL2_ttf since 8.3.0: the overlays are painted with QPainter (overlaymanager.cpp), and its
+    # DLL is no longer in libs/ (libs/README.md).
+    LIBS += -llibssl -llibcrypto -lSDL2 -lavcodec -lavutil -lswscale -lopus -ldxgi -ld3d11 -llibplacebo
     CONFIG += ffmpeg libplacebo
 }
 win32:!winrt {
@@ -153,7 +163,7 @@ win32:!winrt {
 }
 macx {
     !disable-prebuilts {
-        LIBS += -lssl.3 -lcrypto.3 -lavcodec.62 -lavutil.60 -lswscale.9 -lopus -lSDL2 -lSDL2_ttf
+        LIBS += -lssl.3 -lcrypto.3 -lavcodec.62 -lavutil.60 -lswscale.9 -lopus -lSDL2
         CONFIG += discord-rpc
     }
 
@@ -164,10 +174,22 @@ macx {
 SOURCES += \
     settings/menusettings.cpp \
     backend/nvaddress.cpp \
-    backend/coverpalette.cpp \
     backend/linkspeed.cpp \
     backend/linkmatcher.cpp \
     backend/powerstatus.cpp \
+    backend/windowmove.cpp \
+    backend/windowchrome.cpp \
+    backend/uisound.cpp \
+    backend/uianimationdriver.cpp \
+    backend/logsandcache.cpp \
+    backend/windowslocation.cpp \
+    backend/xboxpadpower.cpp \
+    backend/steamartwork.cpp \
+    backend/signinlaunch.cpp \
+    backend/tvlink.cpp \
+    backend/huesyncclient.cpp \
+    backend/pyrowavetest.cpp \
+    backend/pyrowaveudpprobe.cpp \
     backend/gradientimage.cpp \
     backend/launchgate.cpp \
     streaming/launchcurtain.cpp \
@@ -196,12 +218,16 @@ SOURCES += \
     settings/videooptions.cpp \
     settings/shortcutmanager.cpp \
     streaming/input/abstouch.cpp \
+    streaming/input/dualsensehaptics.cpp \
+    streaming/input/dualsensehid.cpp \
     streaming/input/gamepad.cpp \
     streaming/input/input.cpp \
     streaming/input/keyboard.cpp \
     streaming/input/mouse.cpp \
     streaming/input/reltouch.cpp \
     streaming/session.cpp \
+    streaming/clipboardsync.cpp \
+    streaming/clipboardcrypto.cpp \
     streaming/audio/audio.cpp \
     streaming/audio/renderers/sdlaud.cpp \
     gui/computermodel.cpp \
@@ -211,7 +237,6 @@ SOURCES += \
     singleinstance.cpp \
     XboxTileArtwork.cpp \
     SessionTelemetrySampler.cpp \
-    HueSyncManager.cpp \
     TailscaleManager.cpp \
     streaming/bandwidth.cpp \
     streaming/streamutils.cpp \
@@ -221,21 +246,39 @@ SOURCES += \
     gui/sdlgamepadkeynavigation.cpp \
     streaming/video/overlaymanager.cpp \
     streaming/video/streamsettingsoverlay.cpp \
+    streaming/vrrratepolicy.cpp \
     backend/systemproperties.cpp \
+    backend/appupdate.cpp \
+    backend/networkbuffers.cpp \
+    diagnostics/gputrace.cpp \
     wm.cpp
 
 HEADERS += \
     settings/menusettings.h \
     SDL_compat.h \
     backend/nvaddress.h \
-    backend/coverpalette.h \
     backend/linkspeed.h \
     backend/linkmatcher.h \
     backend/powerstatus.h \
+    backend/windowmove.h \
+    backend/windowchrome.h \
+    backend/uisound.h \
+    backend/uianimationdriver.h \
+    backend/logsandcache.h \
+    backend/windowslocation.h \
+    backend/xboxpadpower.h \
+    backend/steamartwork.h \
+    backend/signinlaunch.h \
+    backend/tvlink.h \
+    backend/huesyncclient.h \
+    backend/pyrowavetest.h \
+    backend/pyrowaveudpprobe.h \
+    logfile.h \
     backend/gradientimage.h \
     backend/launchgate.h \
     streaming/launchcurtain.h \
     backend/nvapp.h \
+    backend/librarysearch.h \
     cli/pair.h \
     settings/compatfetcher.h \
     settings/mappingfetcher.h \
@@ -260,7 +303,13 @@ HEADERS += \
     settings/videooptions.h \
     settings/shortcutmanager.h \
     streaming/input/input.h \
+    streaming/input/dualsensehaptics.h \
+    streaming/input/dualsensehid.h \
+    streaming/input/dualsensetriggers.h \
+    ../third-party/saxense/packet.h \
     streaming/session.h \
+    streaming/clipboardsync.h \
+    streaming/clipboardcrypto.h \
     streaming/audio/renderers/renderer.h \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \
@@ -270,9 +319,9 @@ HEADERS += \
     singleinstance.h \
     XboxTileArtwork.h \
     SessionTelemetrySampler.h \
-    HueSyncManager.h \
     TailscaleManager.h \
     streaming/video/decoder.h \
+    streaming/vrrratepolicy.h \
     streaming/bandwidth.h \
     streaming/streamutils.h \
     path.h \
@@ -281,7 +330,16 @@ HEADERS += \
     gui/sdlgamepadkeynavigation.h \
     streaming/video/overlaymanager.h \
     streaming/video/streamsettingsoverlay.h \
-    backend/systemproperties.h
+    backend/systemproperties.h \
+    windowsvblankvirtualization.h \
+    backend/networkbuffers.h \
+    diagnostics/gputrace.h \
+    streaming/video/pyrowave/pyrowavebitrate.h \
+    streaming/video/pyrowave/pyrowavebandwidth.h \
+    streaming/video/pyrowave/pyrowavecalibrationpolicy.h \
+    streaming/video/pyrowave/pyrowavelinkpolicy.h \
+    streaming/video/pyrowave/pyrowaveprotocol.h \
+    backend/appupdate.h
 
 # Platform-specific renderers and decoders
 ffmpeg {
@@ -293,15 +351,43 @@ ffmpeg {
         streaming/video/ffmpeg-renderers/genhwaccel.cpp \
         streaming/video/ffmpeg-renderers/sdlvid.cpp \
         streaming/video/ffmpeg-renderers/swframemapper.cpp \
-        streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+        streaming/video/ffmpeg-renderers/pacer/pacer.cpp \
+        streaming/video/ffmpeg-renderers/pacer/vrrpacingworker.cpp \
+        streaming/video/ffmpeg-renderers/pacer/vrr/vrrtimingcontroller.cpp \
+        streaming/video/ffmpeg-renderers/pacer/vrr/vrrtargetwaiter.cpp \
+        streaming/video/ffmpeg-renderers/pacer/vrr/profile.cpp
 
     HEADERS += \
         streaming/video/ffmpeg.h \
+        streaming/video/incomingframetiming.h \
         streaming/video/ffmpeg-renderers/renderer.h \
         streaming/video/ffmpeg-renderers/genhwaccel.h \
         streaming/video/ffmpeg-renderers/sdlvid.h \
         streaming/video/ffmpeg-renderers/swframemapper.h \
-        streaming/video/ffmpeg-renderers/pacer/pacer.h
+        streaming/video/ffmpeg-renderers/pacer/pacer.h \
+        streaming/video/ffmpeg-renderers/pacer/pacertelemetry.h \
+        streaming/video/ffmpeg-renderers/pacer/vrrpacingworker.h \
+        streaming/video/ffmpeg-renderers/ivrrframepresenter.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/vrrtypes.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/presentationtiming.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/prediction.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/recentreadiness.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/readinesswindow.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/readinessfeedback.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/smoothnessfeedback.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/vrrtimingcontroller.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/vrrframedroppolicy.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/vrrtargetwaiter.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/vrrcatchup.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/receivedeadline.h \
+        streaming/video/ffmpeg-renderers/vrrpreparedframe.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/profile.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/profilecodec.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/intervalbuffer.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/meanmissbuffer.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/reserve.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/tracequeue.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/workload.h
 }
 libva {
     message(VAAPI renderer selected)
@@ -433,11 +519,20 @@ win32:!winrt {
     SOURCES += \
         streaming/video/ffmpeg-renderers/dxva2.cpp \
         streaming/video/ffmpeg-renderers/d3d11va.cpp \
+        streaming/video/ffmpeg-renderers/d3d11composition.cpp \
+        streaming/video/ffmpeg-renderers/d3d11pyrowave.cpp \
         streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.cpp
 
     HEADERS += \
         streaming/video/ffmpeg-renderers/dxva2.h \
         streaming/video/ffmpeg-renderers/d3d11va.h \
+        streaming/video/ffmpeg-renderers/d3d11composition.h \
+        streaming/video/ffmpeg-renderers/d3d11pyrowave.h \
+        streaming/video/pyrowave/pyrowavesurfaces.h \
+        streaming/video/ffmpeg-renderers/presentationclock.h \
+        streaming/video/ffmpeg-renderers/dxgipresent.h \
+        streaming/video/ffmpeg-renderers/d3d11fencewait.h \
+        streaming/video/ffmpeg-renderers/d3d11bindpolicy.h \
         streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h
 }
 macx {
@@ -485,6 +580,32 @@ wayland {
     HEADERS += streaming/video/ffmpeg-renderers/pacer/waylandvsyncsource.h
 }
 
+# PyroWave (6.4.0, from Nonary's vrr18): the codec decodes in Vulkan into D3D11 surfaces it
+# shares with the renderer. The library is the pyrowave/ subproject (see moonlight-qt.pro,
+# whose condition must match this one). Nonary's Linux branch (libplacebo) is not taken.
+win32:!winrt:contains(QT_ARCH, x86_64):!disable-pyrowave {
+    message(PyroWave decoder enabled)
+    CONFIG += pyrowave
+}
+pyrowave {
+    DEFINES += HAVE_PYROWAVE
+
+    SOURCES += \
+        streaming/video/pyrowave/pyrowavedecoder.cpp \
+        streaming/video/pyrowave/pyrowaveframing.cpp
+    HEADERS += \
+        streaming/video/pyrowave/pyrowavedecoder.h \
+        streaming/video/pyrowave/pyrowaveframing.h \
+        streaming/video/pyrowave/pyrowavesurfaces.h
+
+    # Only pyrowave.h is included from the vendored tree
+    INCLUDEPATH += $$PWD/../pyrowave/pyrowave
+
+    win32:CONFIG(release, debug|release): LIBS += -L$$OUT_PWD/../pyrowave/release/ -lpyrowave
+    else:win32:CONFIG(debug, debug|release): LIBS += -L$$OUT_PWD/../pyrowave/debug/ -lpyrowave
+    win32: LIBS += -luser32
+}
+
 RESOURCES += \
     resources.qrc \
     qml.qrc
@@ -514,8 +635,8 @@ win32:CONFIG(release, debug|release): LIBS += -L$$OUT_PWD/../h264bitstream/relea
 else:win32:CONFIG(debug, debug|release): LIBS += -L$$OUT_PWD/../h264bitstream/debug/ -lh264bitstream
 else:unix: LIBS += -L$$OUT_PWD/../h264bitstream/ -lh264bitstream
 
-INCLUDEPATH += $$PWD/../h264bitstream/h264bitstream
-DEPENDPATH += $$PWD/../h264bitstream/h264bitstream
+INCLUDEPATH += $$PWD/../h264bitstream
+DEPENDPATH += $$PWD/../h264bitstream
 
 !winrt {
     win32:CONFIG(release, debug|release): LIBS += -L$$OUT_PWD/../AntiHooking/release/ -lAntiHooking
@@ -589,13 +710,16 @@ VERSION = "$$cat(version.txt)"
 DEFINES += VERSION_STR=\\\"$$cat(version.txt)\\\"
 
 # ⚠️ VERSION_STR arrives as a -D, which jom cannot see change: after bumping
-# version.txt, delete release\main.obj and release\systemproperties.obj (or
-# clean-build), or the app keeps printing the old number out of stale objects.
-# The exe's FileVersion updates either way, so it is not a valid check — read
-# the string out of systemproperties.obj instead.
+# version.txt, delete release\main.obj, release\systemproperties.obj and
+# release\appupdate.obj (or clean-build), or the app keeps printing the old
+# number out of stale objects. The exe's FileVersion updates either way, so it
+# is not a valid check — read the string out of systemproperties.obj instead.
 #
-# Those two are the whole list: main.cpp and backend/systemproperties.cpp are
-# the only files that use VERSION_STR. This comment also named
+# Those three are the whole list: main.cpp, backend/systemproperties.cpp and
+# backend/appupdate.cpp are the only compiled files that use VERSION_STR. A
+# stale appupdate.obj is the quieter failure of the three: the version shown is
+# right, while the self-update compares against the old one and offers (or
+# hides) the wrong update. This comment also named
 # release\autoupdatechecker.obj until 07/09/2026, and that object cannot exist —
 # backend/autoupdatechecker.cpp is not in SOURCES, does not appear in the
 # generated Makefile, and nothing includes its header. The file is in the tree

@@ -20,7 +20,7 @@ FocusScope {
      * Indices that are not drawn at all, and that navigation steps over as if they were
      * not in the list. Empty by default.
      *
-     * ⚠️ Hidden, not removed from `labels`: the override panels keep parallel arrays of
+     * ⚠️ Hidden, not removed from `labels`: callers keep parallel arrays of
      * labels and values, and every one of their lookups is by index. Taking an entry out
      * of the list would shift the mapping under all of them; taking it out of the drawing
      * leaves it exactly where it was.
@@ -36,6 +36,13 @@ FocusScope {
      * Selection and navigation ignore this entirely.
      */
     property var nativeIndices: []
+
+    // One place decides what a pill press means: the mouse and ◀/▶ both come through here.
+    function _choose(i) {
+        if (selector.currentIndex === i && selector.currentIndex !== -1) return
+        selector.currentIndex = i
+        selector.activated(i)
+    }
 
     function isNative(i) {
         for (var k = 0; k < nativeIndices.length; ++k)
@@ -63,17 +70,18 @@ FocusScope {
     // had vanished.
     function isSkipped(i) { return isDisabled(i) || isHidden(i) }
 
-    readonly property color _accent:    Theme.accent
-    // The container carries a trace of the accent, the same way the page background does, so
-    // the control belongs to the palette instead of sitting on it as a grey box.
-    readonly property color _bgPill:    Qt.tint(Theme.card, Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                                                    Theme.accent.b, 0.07))
-    readonly property color _border:    Theme.line
-    // Was a hardcoded near-black green. That was only ever legible because the accent was
-    // green too: on an amber or lime accent it is dark green on yellow, and on a deep blue one
-    // it is black on navy. Theme decides this from the accent's luminance, which is the whole
-    // reason a user-chosen accent can be allowed at all.
-    readonly property color _textOn:    Theme.onAccent
+    readonly property color _accent:    Theme.accentFill
+    /*
+     * ⚠️ Glass since 05/11/2026 (Marcello, variant A of docs/mockups/pulsanti): the strip is a
+     * wash of the reading colour under Theme.lineHigh, the hairline of the host card's buttons,
+     * and the selection the same glass tinted by the accent (18%) under a 55% accent hairline,
+     * words in Theme.text. Until then the strip was a solid card-coloured pill (the card tinted
+     * 7% by the accent, 50% opaque) and the selection a solid accent with dark words.
+     */
+    readonly property color _bgPill:    Qt.rgba(Theme.tintBase.r, Theme.tintBase.g, Theme.tintBase.b, 0.05)
+    readonly property color _border:    Theme.lineHigh
+    // (`_textOn`, the dark words on the solid selection, went with it on 05/11/2026: on glass
+    // the selected words are Theme.text.)
     readonly property color _textOff:   Theme.text2
 
     /*
@@ -110,9 +118,53 @@ FocusScope {
     Rectangle {
         anchors.fill: parent
         radius: selector._px(8)
-        color: selector._bgPill
+        // Focused: the strip's border turns to the accent (2 px, like every focused button) and
+        // the selection inside it deepens — see the slider.
+        color: selector._keyFocused ? Qt.rgba(selector._accent.r, selector._accent.g, selector._accent.b, 0.06)
+                                    : selector._bgPill
         border.color: selector._keyFocused ? selector._accent : selector._border
-        border.width: selector._keyFocused ? 3 : 1
+        border.width: selector._keyFocused ? 2 : 1
+    }
+
+    /*
+     * The selection, ONE shape that slides from pill to pill (7.0.0) — the iOS segmented
+     * control. It used to be a fill inside each pill, switched off in one and on in the other.
+     * Glass tinted by the accent.
+     * It does not animate the first time it is placed, only when the choice moves.
+     */
+    // pills.count is read so this re-evaluates once the Repeater has built its items.
+    readonly property Item _selItem: (pills.count > 0 && selector.currentIndex >= 0)
+                                     ? pills.itemAt(selector.currentIndex) : null
+    property bool _slideReady: false
+    Component.onCompleted: Qt.callLater(function() { selector._slideReady = true })
+
+    Rectangle {
+        id: slider
+        visible: selector._selItem !== null && selector._selItem.visible
+        x: selector._selItem ? row.x + selector._selItem.x + selector._px(2) : 0
+        y: row.y + selector._px(2)
+        width: selector._selItem ? selector._selItem.width - selector._px(4) : 0
+        height: selector._px(30) - selector._px(4)
+        radius: selector._px(5)
+        // Glass tinted by the accent.
+        color: Qt.rgba(selector._accent.r, selector._accent.g, selector._accent.b,
+                         selector._keyFocused ? 0.26 : 0.18)
+        border.color: Qt.rgba(selector._accent.r, selector._accent.g, selector._accent.b,
+                              selector._keyFocused ? 1.0 : 0.55)
+        border.width: 1
+        opacity: (selector._selItem && selector.isDisabled(selector.currentIndex)) ? 0.4 : 1.0
+        Behavior on x {
+            enabled: selector._slideReady && !Theme.reduceAnimations
+            NumberAnimation { duration: 190; easing.type: Easing.OutBack; easing.overshoot: 1.05 }
+        }
+        Behavior on width {
+            enabled: selector._slideReady && !Theme.reduceAnimations
+            NumberAnimation { duration: 190; easing.type: Easing.OutBack; easing.overshoot: 1.05 }
+        }
+        Behavior on color {
+            enabled: selector._slideReady && !Theme.reduceAnimations
+            ColorAnimation { duration: 160 }
+        }
     }
 
     Row {
@@ -121,13 +173,15 @@ FocusScope {
         spacing: 0
 
         Repeater {
+            id: pills
             model: selector.labels
             delegate: Item {
                 id: pill
                 width: pillLabel.implicitWidth + selector._pillPadX * 2
                 height: selector._px(30)
 
-                readonly property bool _selected: selector.currentIndex === index
+                readonly property bool _selected: selector.currentIndex >= 0
+                                                  && selector.currentIndex === index
                 readonly property bool _disabled: selector.isDisabled(index)
 
                 // A Row leaves out what is not visible, so the strip closes up on its own and
@@ -141,13 +195,6 @@ FocusScope {
 
                 HoverState { id: hov }
 
-                Rectangle {
-                    anchors.fill: parent
-                    anchors.margins: selector._px(2)
-                    radius: selector._px(5)
-                    color: pill._selected ? selector._accent : "transparent"
-                    opacity: pill._disabled ? 0.4 : 1.0
-                }
                 // The native marker. Inside the pill's own rounded corner rather than
                 // floating over the strip, so it moves and disappears with its pill.
                 // On the selected pill it is drawn in the text colour: an accent dot on
@@ -160,18 +207,19 @@ FocusScope {
                     anchors.right: parent.right
                     anchors.topMargin: selector._px(5)
                     anchors.rightMargin: selector._px(6)
-                    color: pill._selected ? selector._textOn : selector._accent
-                    opacity: pill._disabled ? 0.4 : (pill._selected ? 0.5 : 1.0)
+                    // The selection is glass now (05/11/2026), so the accent dot shows on it.
+                    color: Theme.ink
+                    opacity: pill._disabled ? 0.4 : 1.0
                 }
                 Label {
                     id: pillLabel
                     anchors.centerIn: parent
                     text: modelData
-                    color: pill._disabled ? Theme.offline
-                         : pill._selected ? selector._textOn
-                         :                  selector._textOff
+                    color: pill._disabled  ? Theme.offline
+                         : pill._selected  ? Theme.text
+                         :                   selector._textOff
                     font.family: Theme.family
-                    font.pixelSize: selector._px(Theme.fontSmall)
+                    font.pixelSize: selector._px(Theme.fontSmall * Theme.textScale)
                     font.bold: pill._selected
                 }
                 // The one control in the app whose hover is a wash rather than a border: the
@@ -179,15 +227,13 @@ FocusScope {
                 // two pixels away is noise. A pill is a filled shape, so it lightens.
                 //
                 // ⚠️ The SELECTED pill does not light up. Hovering the option you already have
-                // chosen has nothing to say, and five percent of white over a full accent
-                // moves red from 0 to 13 and leaves green and blue where they are — it would
-                // have been a promise the pixels could not keep. The cursor still says it is
-                // clickable.
+                // chosen has nothing to say, and the selection is already a tinted glass the wash
+                // would only muddy. The cursor still says it is clickable.
                 Rectangle {
                     anchors.fill: parent
                     anchors.margins: selector._px(2)
                     radius: selector._px(5)
-                    color: Qt.rgba(1, 1, 1, 0.05)
+                    color: Qt.rgba(Theme.tintBase.r, Theme.tintBase.g, Theme.tintBase.b, 0.08)
                     opacity: (hov.active && !pill._selected) ? 1 : 0
 
                     Behavior on opacity {
@@ -201,10 +247,7 @@ FocusScope {
                     // enabled / cursorShape / hoverEnabled are HoverState's job now.
                     onClicked: {
                         selector.forceActiveFocus()
-                        if (selector.currentIndex !== index) {
-                            selector.currentIndex = index
-                            selector.activated(index)
-                        }
+                        selector._choose(index)
                     }
                 }
             }
@@ -214,23 +257,39 @@ FocusScope {
     // At a boundary we leave the event UNaccepted so KeyNavigation.left/right
     // (if set on the instance) can move focus to a neighbour — e.g. Right past
     // the last profile tab focuses the "+ Add" button.
-    Keys.onLeftPressed: {
-        var i = selector.currentIndex - 1
+    function _cursorIndex() { return selector.currentIndex >= 0 ? selector.currentIndex : 0 }
+
+    /*
+     * Nothing is drawn as selected: a custom value is in force (currentIndex -1). Then the
+     * first press has nowhere to step FROM, so it selects the first pill instead — otherwise
+     * ▶ would appear to skip a pill and ◀ would walk the focus out of the control.
+     */
+    readonly property bool _nothingDrawn: selector.currentIndex < 0
+    Keys.onLeftPressed: function(event) {
+        if (selector._nothingDrawn) {
+            selector._choose(0)
+            event.accepted = true
+            return
+        }
+        var i = selector._cursorIndex() - 1
         while (i >= 0 && selector.isSkipped(i)) i--
         if (i >= 0) {
-            selector.currentIndex = i
-            selector.activated(i)
+            selector._choose(i)
             event.accepted = true
         } else {
             event.accepted = false
         }
     }
-    Keys.onRightPressed: {
-        var i = selector.currentIndex + 1
+    Keys.onRightPressed: function(event) {
+        if (selector._nothingDrawn) {
+            selector._choose(0)
+            event.accepted = true
+            return
+        }
+        var i = selector._cursorIndex() + 1
         while (i < selector.labels.length && selector.isSkipped(i)) i++
         if (i < selector.labels.length) {
-            selector.currentIndex = i
-            selector.activated(i)
+            selector._choose(i)
             event.accepted = true
         } else {
             event.accepted = false

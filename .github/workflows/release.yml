@@ -79,7 +79,7 @@ jobs:
           if-no-files-found: error
   windows:
     needs: metadata
-    runs-on: windows-2022
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v5
       - uses: ilammy/msvc-dev-cmd@v1
@@ -87,7 +87,8 @@ jobs:
           arch: x64
       - uses: jurplel/install-qt-action@v4
         with:
-          version: '6.8.3'
+          version: '6.12.0'
+          aqtsource: git+https://github.com/miurahr/aqtinstall.git@076e1659807d0b362a3ed684d54c2e9c775eb9c7
           arch: win64_msvc2022_64
           cache: true
       - name: Build installer and ZIP

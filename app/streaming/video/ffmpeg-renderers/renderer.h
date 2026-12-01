@@ -186,7 +186,11 @@ typedef struct _PACING_MEASUREMENT {
     // written on a 1 Hz tick would double-count or skip windows more or less at random.
     unsigned long long sequence;
 } PACING_MEASUREMENT, *PPACING_MEASUREMENT;
+class IVrrFramePresenter;
+class IPyroWaveSurfacePool;
+class IPyroWaveVulkanPool;
 
+class GpuTrace;
 class IFFmpegRenderer : public Overlay::IOverlayRenderer {
 public:
     enum class RendererType {
@@ -210,6 +214,7 @@ public:
     virtual bool initialize(PDECODER_PARAMETERS params) = 0;
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) = 0;
     virtual void renderFrame(AVFrame* frame) = 0;
+    virtual GpuTrace* gpuDiagnosticTrace() { return nullptr; }
 
     enum class InitFailureReason
     {
@@ -332,6 +337,25 @@ public:
         return true;
     }
 
+    // Renderers opt into VRR through a separate presenter rather than changing
+    // renderFrame().  The ordinary fixed and unpaced paths continue to call
+    // renderFrame() exactly as before.
+    virtual IVrrFramePresenter* getVrrFramePresenter() {
+        return nullptr;
+    }
+
+    // Renderers that can display PyroWave frames expose the surface pool the
+    // PyroWave decoder writes into. Only valid after initialize() succeeded
+    // for a PyroWave video format.
+    virtual IPyroWaveSurfacePool* getPyroWaveSurfacePool() {
+        return nullptr;
+    }
+
+    // Linux renderers on Vulkan lend planes on their own VkDevice instead
+    virtual IPyroWaveVulkanPool* getPyroWaveVulkanPool() {
+        return nullptr;
+    }
+
     virtual bool isDirectRenderingSupported() {
         // The renderer can render directly to the display
         return true;
@@ -378,6 +402,8 @@ public:
     RendererType getRendererType() {
         return m_Type;
     }
+
+    virtual QString getCalibrationIdentity() { return {}; }
 
     const char *getRendererName() {
         switch (m_Type) {

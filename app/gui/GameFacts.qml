@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Window
 
 import Theme 1.0
+import WindowMove 1.0
 
 /*
  * ── One game, presented (5.7.0) ──────────────────────────────────────────────────────────
@@ -26,7 +27,7 @@ Item {
 
     /*
      * Optional badge above the picture, in two tones: the statement, then the quieter figure
-     * beside it — "LAST PLAYED FOR 18 H 42 M" · "2 H AGO".
+     * beside it — "LAST PLAYED 2 H AGO" · "18 H 42 M TOTAL".
      *
      * Home needs one; without it the card simply has a game on it and never says why. The
      * spotlight does not: the library beside it already establishes that this is the selected
@@ -39,6 +40,11 @@ Item {
      */
     property string badgeMain: ""
     property string badgeMuted: ""
+    // A live dot at the head of the badge (6.0.0), for a state that is happening now rather
+    // than a fact about the past — Home's "Streaming now". It pulses on the same rhythm as the
+    // STREAMING tag on the host page's rows, and holds still with reduced animations.
+    // Transparent means no dot.
+    property color  badgeDot: "transparent"
     property string title: ""
     property url    cover: ""
 
@@ -53,8 +59,18 @@ Item {
     // settings". The store is kept apart because it is the half with a picture.
     property string metaExtra: ""
     property color  metaColor: Theme.text2
+    // The grey tones of the badge and the figures. The theme's, except on the host page over
+    // its cover in Light, which needs a darker grey (AppsScreen._text2/_text3).
+    property color  tone2: Theme.text2
+    property color  tone3: Theme.text3
 
+    // The store icons are white-only drawings; in Light they swap to their *_dark twins
+    // (7.0.0). Theme.light is read here, inside the binding that calls this, so it tracks.
     function storeIconSource(s) {
+        var p = _storeIcon(s)
+        return (p !== "" && Theme.light) ? p.replace(".svg", "_dark.svg") : p
+    }
+    function _storeIcon(s) {
         if (s === "Steam")           return "qrc:/res/store_steam.svg"
         if (s === "Epic Games")      return "qrc:/res/store_epic.svg"
         if (s === "GOG")             return "qrc:/res/store_gog.svg"
@@ -124,6 +140,8 @@ Item {
         id: titleProbe
         visible: false
         width: root._textW
+        // Plain text: a name from the host, never markup (8.5.0, security review).
+        textFormat: Text.PlainText
         text: root.title
         font.family: Theme.family
         font.pixelSize: root._px(Theme.fontDisplay)
@@ -173,10 +191,29 @@ Item {
                 anchors.centerIn: parent
                 spacing: root._px(9)
 
+                Rectangle {
+                    id: badgeDotMark
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: root.badgeDot.a > 0
+                    width: root._px(8); height: width
+                    radius: width / 2
+                    color: root.badgeDot
+
+                    SequentialAnimation on opacity {
+                        running: badgeDotMark.visible && !Theme.reduceAnimations
+                        // Held while the window is dragged — see WindowMove / AmbientWaves.
+                        paused: running && WindowMove.moving
+                        loops: Animation.Infinite
+                        alwaysRunToEnd: true
+                        NumberAnimation { to: 0.45; duration: 900; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1.0;  duration: 900; easing.type: Easing.InOutSine }
+                    }
+                }
+
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.badgeMain.toUpperCase()
-                    color: Theme.text2
+                    color: root.tone2
                     font.family: Theme.family
                     font.pixelSize: root._px(Theme.fontBody)
                     font.weight: Font.DemiBold
@@ -186,7 +223,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: text.length > 0
                     text: root.badgeMuted.toUpperCase()
-                    color: Theme.text3
+                    color: root.tone3
                     font.family: Theme.family
                     font.pixelSize: root._px(Theme.fontBody)
                     font.weight: Font.DemiBold
@@ -242,6 +279,8 @@ Item {
                 id: titleText
                 width: parent.width
                 height: root._titleBoxH
+                // Plain text: a name from the host, never markup (8.5.0, security review).
+                textFormat: Text.PlainText
                 text: root.title
                 color: Theme.text
                 font.family: Theme.family
@@ -379,7 +418,7 @@ Item {
                         Text {
                             anchors.horizontalCenter: parent.horizontalCenter
                             text: modelData.c
-                            color: Theme.text3
+                            color: root.tone3
                             font.family: Theme.family
                             font.pixelSize: root._px(Theme.fontCaption)
                             font.letterSpacing: root.u * 1.5

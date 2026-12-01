@@ -19,6 +19,7 @@ try {
 } finally { Pop-Location }
 Copy-Item "$build/app/release/StreamLight.exe" $deploy
 Copy-Item "$build/AntiHooking/release/AntiHooking.dll" $deploy
+Copy-Item "$build/service/release/StreamLightService.exe" $deploy
 Copy-Item "$root/libs/windows/lib/x64/*.dll" $deploy
 Copy-Item "$root/app/SDL_GameControllerDB/gamecontrollerdb.txt" $deploy
 Copy-Item "$root/LICENSE" "$deploy/LICENSE.txt"

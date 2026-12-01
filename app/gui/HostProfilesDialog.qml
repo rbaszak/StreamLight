@@ -1,184 +1,336 @@
 import Theme 1.0
 import QtQuick 2.15
 import QtQuick.Controls 2.15
-import QtQuick.Layouts 1.15
-import QtQuick.Window 2.2
 
 import StreamingPreferences 1.0
-import SystemProperties 1.0
+import InputHints 1.0
+import SdlGamepadKeyNavigation 1.0
 
-// Per-host streaming profiles (StreamLight 4.0.0). Up to 3 named profiles per
-// host, each overriding a subset of the global StreamingPreferences (same model
-// as the per-game dialog). One profile is "active" — applied as a host-level
-// override at launch (below any per-game override), shown by the tile chip and
-// switched by the LB/RB status-bar shortcut.
-//
-// Switching the profile tab makes that profile active. Editing name/settings
-// writes live. Fully d-pad navigable. Mirrors AppSettingsDialog's look.
+/*
+ * Host profiles (StreamLight 4.0.0; redone in 8.8.0 for #53 — variant A «Elenco» of
+ * docs/mockups/profili/ProfilesAMockup.qml, with the scheme «Valore con A»).
+ *
+ * Almost the whole window. On the left a sidebar the D-pad walks up and down:
+ *   · Sort — Alphabetical, Created or Custom; in Custom, R3 (M) picks a profile up, ▲▼ carry it,
+ *     A puts it down, B puts it back where it was. The mouse drags it;
+ *   · Global — the settings of Settings, editable from here too;
+ *   · the profiles, in that order (the same order the triggers cycle and Home's list shows);
+ *   · + Add a profile.
+ * A on a row makes it the one this host streams with, and the right side shows it: one list in
+ * sections (OverrideSheet), ▶ to go there, ◀ to come back.
+ *
+ * ⚠️ One key handler for the whole dialog (`root`), with the cursor kept here as a zone and an
+ * index — no focus chain. The old dialog's chips, tabs and rows each took the focus, and every
+ * child popup that closed had a chance to hand it to the wrong one.
+ */
 Popup {
     id: dlg
 
-    // Shared dialog measurements — see Theme.uiScale.
+    // 7.0.0: the shared spring in and quick out (PopEnter/PopExit), off with Reduce animations.
+    enter: PopEnter {}
+    exit: PopExit {}
+
     readonly property real _u: Theme.uiScale
     function _px(n) { return Math.round(n * _u) }
+    // Settings' text scale (Theme.textScale 0.88 there), whatever the page behind the dialog uses.
+    function _fpx(n) { return Math.round(n * _u * 0.88) }
 
     property var computerModel: null
     property int pcIndex: -1
     property string hostName: ""
 
-    readonly property color _accent: Theme.accent
-    readonly property color _danger: Theme.danger
-    readonly property color _text:   Theme.text
-    readonly property color _dim:    Theme.text2
-    readonly property color _line:   Theme.line
-    // ⚠️ These are measurements, so they scale like everything else in the dialog.
-    // They used to be raw pixels while their contents were already scaled, which meant
-    // the gap between a row and the control inside it shrank as the screen grew: the
-    // Name field (_px(38)) fitted a flat 52 px row at 1.0, touched its edges at 1.32,
-    // and at 1.60 stood 61 px tall in a 52 px row, bleeding over the separators into
-    // the rows above and below. Declaring a constant rather than a binding is what hid
-    // them from both conversion passes in §46 — neither looked at property definitions.
-    readonly property int   _rowH:   _px(52)
-    readonly property int   _padX:   _px(28)
-    readonly property int   _tabH:   _px(36)
+    // 20 since 8.8.3 (#54), was 14 — the same figure as HostProfileManager::kMaxNameLen.
+    readonly property int _maxNameLen: 20
 
-    // Everything the scrolling row list does NOT get: the header, the profile tab
-    // row, the footer, and enough margin that the dialog never touches the top and
-    // bottom of the screen.
-    //
-    // ⚠️ This was a flat 170 px while every piece it stands for scaled with the
-    // dialog. At 1.0 that was about right; at 1.60 the chrome really takes ~314 and
-    // the popup ran off the screen at both ends, taking the footer buttons with it.
-    // Derived from the same constants the chrome is built from, so the two cannot
-    // drift apart again.
-    readonly property int   _chromeH: _px(44) + _px(52) + _px(52) + _px(48)
-    readonly property int   _maxProfiles: 3
-    readonly property int   _maxNameLen: 14
+    // ── What the host holds ──
+    property int  profileCount: 0
+    property int  sortMode: 1                 // HostProfileManager::SortMode — 0 A–Z, 1 Created, 2 Custom
+    property int  activeSlot: -1              // -1 = Global
+    property var  _info: ({})                 // created → { slot, name, n }
+    property var  _orderCreated: []           // the profiles as shown, by creation number
+    property var  _base: ({})                 // Global, as values (ComputerModel.globalValues)
+    property var  _own: ({})                  // the active profile's own values
+    property var  _counts: ({})               // key → how many profiles change it
+    readonly property int _activeCreated: {
+        for (var c in _info) if (_info[c].slot === activeSlot) return parseInt(c)
+        return -1
+    }
+    ListModel { id: profModel }               // one entry per profile, keyed by creation: it survives a re-sort
 
-    // Currently-edited slot (== active slot). -1 means OFF (no profile active):
-    // profiles may still exist, but the host falls back to the global settings.
-    property int editingSlot: -1
-    property int profileCount: 0
-    property var _tabLabels: []
-    property bool _loading: false
-    // True when a profile is selected for editing (not OFF and at least one exists).
-    readonly property bool _editing: profileCount > 0 && editingSlot >= 0
+    readonly property var _sortNames: [qsTr("Alphabetical"), qsTr("Created"), qsTr("Custom")]
+    readonly property var _sortHints: [qsTr("A to Z"), qsTr("Oldest first"), qsTr("Your order")]
 
-    /*
-     * What "Global" holds, per row, keyed the way the override map is. Filled on open
-     * from ComputerModel::globalLabels(). See the longer note in AppSettingsDialog: a
-     * profile that says it follows Global, without saying what Global is, sends the user
-     * out to Settings to find out and back again.
-     *
-     * A profile sits directly on the global settings, so there is no middle level here —
-     * this is the global value and nothing else.
-     */
-    property var _globalValues: ({})
+    readonly property var _sections: [
+        { title: qsTr("Stream"),      keys: ["resolution", "fps", "codec", "hdr", "yuv444", "bitrate"] },
+        { title: qsTr("Display"),     keys: ["displaymode", "vsync", "framepacing", "fractionalvsync", "vrr"] },
+        { title: qsTr("Audio"),       keys: ["audio"] },
+        { title: qsTr("Network"),     keys: ["matchlink"] },
+        { title: qsTr("StreamTweak"), keys: ["waitgame"] }
+    ]
 
-    function _globalText(key) {
-        var v = _globalValues[key]
-        return (v === undefined || v === "") ? qsTr("Global") : qsTr("Global") + " · " + v
+    // ── The cursor ──
+    property string zone: "side"              // side · sheet · sort
+    property int  sideIdx: 1                  // 0 Sort · 1 Global · 2.. profiles · last + Add
+    property int  sortIdx: 1
+    property int  _movingCreated: -1
+    property int  _movingFrom: -1
+    readonly property bool _moving: _movingCreated >= 0
+    property string _toast: ""
+
+    readonly property int _addIdx: profileCount + 2
+    readonly property bool _onProfile: sideIdx >= 2 && sideIdx < _addIdx
+    function _createdAt(i) { return (i >= 2 && i < _addIdx) ? _orderCreated[i - 2] : -1 }
+    function _slotAt(i) { var c = _createdAt(i); return c >= 0 && _info[c] ? _info[c].slot : -1 }
+
+    // ── Layout of the sidebar ──
+    readonly property int _rowH: _px(58)
+    readonly property int _btnH: _px(40)
+    readonly property int _listTop: _px(132)
+    function _sideY(i) {
+        return i === 0 ? 0 : i === 1 ? _px(58)
+             : i === _addIdx ? _listTop + profileCount * _rowH + _px(14)
+             : _listTop + (i - 2) * _rowH
+    }
+    function _sideH(i) { return (i === 0 || i === _addIdx) ? _btnH : _rowH }
+
+    function _changes(m) { var n = 0; for (var k in m) if (k !== "height") n++; return n }
+    function _say(t) { _toast = t; toastTimer.restart() }
+
+    // ── Reading the host ──
+    function reload() {
+        if (!computerModel || pcIndex < 0) return
+        profileCount = computerModel.hostProfileCount(pcIndex)
+        sortMode = computerModel.hostProfileSortMode(pcIndex)
+        activeSlot = computerModel.hostActiveProfile(pcIndex)
+        var info = {}, counts = {}
+        for (var s = 0; s < profileCount; s++) {
+            var c = computerModel.hostProfileCreated(pcIndex, s)
+            var m = computerModel.hostProfileSettings(pcIndex, s)
+            info[c] = { slot: s, name: computerModel.hostProfileName(pcIndex, s), n: _changes(m) }
+            for (var k in m) {
+                var key = (k === "width" || k === "height") ? "resolution" : k
+                if (k === "height") continue
+                counts[key] = (counts[key] || 0) + 1
+            }
+        }
+        var ord = computerModel.hostProfileOrder(pcIndex), oc = []
+        for (var i = 0; i < ord.length; i++) oc.push(computerModel.hostProfileCreated(pcIndex, ord[i]))
+        _info = info
+        _orderCreated = oc
+        _counts = counts
+        // The model keeps the delegates of profiles that are still there, so a new order moves them.
+        for (var j = profModel.count - 1; j >= 0; j--)
+            if (info[profModel.get(j).created] === undefined) profModel.remove(j)
+        for (var cc in info) {
+            var found = false
+            for (var q = 0; q < profModel.count; q++) if (profModel.get(q).created === parseInt(cc)) { found = true; break }
+            if (!found) profModel.append({ created: parseInt(cc) })
+        }
+        _base = computerModel.globalValues()
+        _own = activeSlot >= 0 ? computerModel.hostProfileSettings(pcIndex, activeSlot) : ({})
+    }
+    function _cursorTo(created) {
+        var p = _orderCreated.indexOf(created)
+        sideIdx = p >= 0 ? p + 2 : (activeSlot < 0 ? 1 : sideIdx)
     }
 
-    // The option that would repeat what the Global pill already says — hidden, so the strip
-    // never offers the same answer twice. Read the long note on the twin of this function in
-    // AppSettingsDialog: same rule, including the one case it must not hide.
-    function _dupIndices(labels, key, current) {
-        var v = _globalValues[key]
-        if (v === undefined || v === "") return []
-        for (var i = 1; i < labels.length; i++)
-            if (labels[i] === v && i !== current) return [i]
-        return []
+    // ── The sidebar's actions ──
+    function activateSide() {
+        if (sideIdx === 0) { openSort(); return }
+        if (sideIdx === 1) { selectGlobal(); return }
+        if (sideIdx === _addIdx) { addProfile(); return }
+        selectSlot(_slotAt(sideIdx))
+    }
+    function selectSlot(slot) {
+        if (slot < 0) return
+        computerModel.setHostActiveProfile(pcIndex, slot)
+        reload()
+        sheet.idx = 0; sheet.toTop()
+    }
+    function selectGlobal() {
+        computerModel.setHostActiveProfile(pcIndex, -1)
+        reload()
+        sheet.idx = 0; sheet.toTop()
+    }
+    function addProfile() {
+        var slot = computerModel.addHostProfile(pcIndex)
+        if (slot < 0) return
+        computerModel.setHostActiveProfile(pcIndex, slot)
+        var c = computerModel.hostProfileCreated(pcIndex, slot)
+        reload()
+        _cursorTo(c)
+        sheet.idx = 0; sheet.toTop()
+    }
+    function renameProfile(slot) {
+        if (slot < 0) return
+        nameDialog.slot = slot
+        nameDialog.created = computerModel.hostProfileCreated(pcIndex, slot)
+        nameDialog.initName = computerModel.hostProfileName(pcIndex, slot)
+        nameDialog.maxLength = _maxNameLen
+        nameDialog.open()
+    }
+    function askRemoveProfile(slot) {
+        if (slot < 0) return
+        removeConfirm.slot = slot
+        removeConfirm.pcName = computerModel.hostProfileName(pcIndex, slot)
+        removeConfirm.open()
+    }
+    function removeProfile(slot) {
+        var pos = sideIdx
+        computerModel.removeHostProfile(pcIndex, slot)
+        reload()
+        sideIdx = Math.max(1, Math.min(pos, _addIdx - (profileCount > 0 ? 1 : 0)))
+        if (profileCount === 0) sideIdx = _addIdx
     }
 
-    // value tables (index 0 == Global placeholder) — mirror AppSettingsDialog
-    //
-    // ⚠️ One table per row, even where two rows offer the same three words. Six of these
-    // used to share _hdrLabels because they were all "Global / On / Off"; now that index 0
-    // carries a value, sharing would print HDR's answer on the V-Sync row.
-    /*
-     * The resolution and frame-rate values on offer (5.5.0): our presets plus whatever this
-     * machine's displays report, built in C++ and shared with the per-game panel and the
-     * Settings screen — see settings/videooptions.h.
-     *
-     * ⚠️ Index 0 stays the Global placeholder and the tables stay index-parallel: every
-     * lookup here is by index, so the offset is applied once and never again.
-     */
-    readonly property var _video: SystemProperties.videoOptions()
-
-    function _nativeIndices(entries) {
-        var out = []
-        for (var i = 0; i < entries.length; i++)
-            if (entries[i].isNative) out.push(i + 1)
-        return out
+    function openSort() { sortIdx = sortMode; zone = "sort" }
+    function chooseSort(m) {
+        var keep = _createdAt(sideIdx)
+        computerModel.setHostProfileSortMode(pcIndex, m)
+        reload()
+        zone = "side"
+        if (keep >= 0) _cursorTo(keep)
     }
 
-    readonly property var _resLabels: [_globalText("resolution")].concat(
-        _video.res.map(function(e) { return e.label }))
-    readonly property var _resW:      [0].concat(_video.res.map(function(e) { return e.width }))
-    readonly property var _resH:      [0].concat(_video.res.map(function(e) { return e.height }))
-    readonly property var _resNative: _nativeIndices(_video.res)
-    readonly property var _fpsLabels: [_globalText("fps")].concat(
-        _video.fps.map(function(e) { return e.label }))
-    readonly property var _fpsVals:   [0].concat(_video.fps.map(function(e) { return e.value }))
-    readonly property var _fpsNative: _nativeIndices(_video.fps)
-    readonly property var _hdrLabels: [_globalText("hdr"), "On", "Off"]
-    readonly property var _vsyncLabels:   [_globalText("vsync"), "On", "Off"]
-    readonly property var _fracVsyncLabels: [_globalText("fractionalvsync"), "On", "Off"]
-    readonly property var _linkLabels:    [_globalText("matchlink"), "On", "Off"]
-    readonly property var _waitLabels:    [_globalText("waitgame"), "On", "Off"]
-    readonly property var _hueLabels:     [_globalText("hue"), "On", "Off"]
-    readonly property var _codecLabels: [_globalText("codec"), "H.264", "HEVC", "AV1"]
-    readonly property var _codecVals:   [-1, 1, 2, 4]
-    readonly property var _fpLabels:  [_globalText("framepacing"), "Off", "On"]
-    readonly property var _fpVals:    [-1, 0, 1]
-    readonly property var _audLabels: [_globalText("audio"), "Stereo", "5.1", "7.1"]
-    readonly property var _audVals:   [-1, 0, 1, 2]
-    readonly property var _dmLabels:  [_globalText("displaymode"), "Fullscreen", "Borderless", "Windowed"]
-    readonly property var _dmVals:    [-1, 0, 1, 2]   // WM_FULLSCREEN / _DESKTOP / WINDOWED
+    // Custom order: the profile is moved for real at each step, so the sidebar shows exactly what
+    // B would undo; B carries it back to where it was picked up.
+    function pick() {
+        var c = _createdAt(sideIdx)
+        if (c < 0) return
+        if (profileCount < 2) return
+        if (sortMode !== 2) { _say(qsTr("Sort: Custom to move a profile")); return }
+        _movingCreated = c
+        _movingFrom = _orderCreated.indexOf(c)
+    }
+    function _moveTo(to) {
+        var from = _orderCreated.indexOf(_movingCreated)
+        to = Math.max(0, Math.min(profileCount - 1, to))
+        if (from < 0 || to === from) return
+        // In Custom the order IS the slot order (HostProfileManager::order).
+        computerModel.moveHostProfile(pcIndex, from, to)
+        reload()
+        sideIdx = to + 2
+    }
+    function drop(keep) {
+        if (!_moving) return
+        if (!keep) _moveTo(_movingFrom)
+        var c = _movingCreated
+        _movingCreated = -1
+        _cursorTo(c)
+    }
 
-    // Effective values of the two settings other rows depend on: this profile's own
-    // override when it has one, otherwise the global setting. The dependent rows
-    // below grey themselves out against these, so the condition is always visible
-    // two rows above the control it governs.
-    readonly property int  _effWindowMode: dmSel.currentIndex > 0
-                                           ? _dmVals[dmSel.currentIndex]
-                                           : StreamingPreferences.windowMode
-    readonly property bool _effVsync:      vsyncSel.currentIndex > 0
-                                           ? (vsyncSel.currentIndex === 1)
-                                           : StreamingPreferences.enableVsync
+    // ── Writing what the sheet asks ──
+    function _defaultBitrate(w, h, fps) {
+        return StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_PYROWAVE
+            ? StreamingPreferences.getDefaultPyroWaveBitrate(w, h, fps, StreamingPreferences.enableYUV444,
+                                                             StreamingPreferences.enableHdr)
+            : StreamingPreferences.getDefaultBitrate(w, h, fps, StreamingPreferences.enableYUV444)
+    }
+    function _autoBitrate() {
+        if (StreamingPreferences.autoAdjustBitrate)
+            StreamingPreferences.bitrateKbps = _defaultBitrate(StreamingPreferences.width, StreamingPreferences.height,
+                                                               StreamingPreferences.fps)
+    }
+    function _setGlobalFps(f) {
+        if (!f || StreamingPreferences.fps === f) return
+        StreamingPreferences.fps = f
+        _autoBitrate()
+    }
 
-    // Frame pacing resolved the same way, for the row below it. ⚠️ It carries V-Sync's
-    // answer with it rather than reporting the stored value on its own: with V-Sync off
-    // the session runs FP_OFF whatever the profile holds, so a row that read this as "on"
-    // would offer a choice that could not act. This is the same collapse Session performs
-    // when it builds the decoder parameters.
-    readonly property bool _effPacing:     _effVsync &&
-                                           (fpSel.currentIndex > 0
-                                            ? (_fpVals[fpSel.currentIndex] === StreamingPreferences.FP_ON)
-                                            : StreamingPreferences.framePacingMode !== StreamingPreferences.FP_OFF)
+    // Global: exactly what the rows of Settings do, side effects included (the bitrate that
+    // follows on automatic, the VRR rate, the codec's ceiling) — see SettingsScreen.qml.
+    function _writeGlobal(key, v) {
+        var P = StreamingPreferences
+        switch (key) {
+        case "resolution": P.width = v.w; P.height = v.h; _autoBitrate(); break
+        case "fps": _setGlobalFps(v); break
+        case "codec":
+            var wasPyro = P.videoCodecConfig === P.VCC_FORCE_PYROWAVE
+            P.videoCodecConfig = v
+            var isPyro = v === P.VCC_FORCE_PYROWAVE, maxKbps = P.getMaxBitrate(v)
+            if (isPyro !== wasPyro && P.autoAdjustBitrate) _autoBitrate()
+            else if (P.bitrateKbps > maxKbps) P.bitrateKbps = maxKbps
+            break
+        case "hdr": P.enableHdr = v; if (P.videoCodecConfig === P.VCC_FORCE_PYROWAVE) _autoBitrate(); break
+        case "yuv444": P.enableYUV444 = v; _autoBitrate(); break
+        case "bitrate": P.bitrateKbps = v; P.autoAdjustBitrate = false; break
+        case "displaymode": P.windowMode = v; break
+        case "vsync": P.enableVsync = v; break
+        case "framepacing": P.framePacingMode = v; break
+        case "fractionalvsync": P.fractionalVsync = v; break
+        case "vrr":
+            P.enableVrr = v
+            var rec = sheet._vrrRec.fps || 0
+            if (rec > 0) {
+                if (v) {
+                    if (P.fps !== rec) { P.fpsBeforeVrr = P.fps; _setGlobalFps(rec) }
+                } else {
+                    if (P.fps === rec && P.fpsBeforeVrr > 0) _setGlobalFps(P.fpsBeforeVrr)
+                    P.fpsBeforeVrr = 0
+                }
+            }
+            break
+        case "audio": P.audioConfig = v; break
+        case "matchlink": P.matchHostLinkSpeed = v; break
+        case "waitgame": P.waitForGameOnScreen = v; break
+        }
+        P.save()
+    }
 
-    property bool _bitrateOverridden: false
-    // Custom resolution override for the edited slot (0 == none / using a preset).
-    property int _customResW: 0
-    property int _customResH: 0
-    // Custom frame-rate override, same tri-state (5.5.0).
-    property int _customFps: 0
-    readonly property bool _hasProfiles: profileCount > 0
+    // A profile: its own map, rewritten whole. The VRR rate rides along as in Settings — on, the
+    // recommended rate is chosen and the one it replaced remembered (by the dialog only); off, it
+    // comes back if the recommended one is still in use.
+    property var _fpsBeforeVrr: null
+    function _writeProfile(key, v) {
+        var m = {}
+        for (var k in _own) m[k] = _own[k]
+        if (key === "resolution") {
+            if (v === undefined) { delete m.width; delete m.height }
+            else { m.width = v.w; m.height = v.h }
+        } else if (v === undefined) delete m[key]
+        else m[key] = v
 
+        if (key === "vrr") {
+            var rec = sheet._vrrRec.fps || 0
+            var wasOn = sheet.vrrOn
+            var on = v !== undefined ? v : !!_base.vrr
+            var fps = m.fps !== undefined ? m.fps : _base.fps
+            if (rec > 0 && on && !wasOn && fps !== rec) {
+                _fpsBeforeVrr = { had: m.fps !== undefined, v: m.fps }
+                if (rec === _base.fps) delete m.fps; else m.fps = rec
+            } else if (rec > 0 && !on && wasOn && fps === rec) {
+                if (_fpsBeforeVrr && _fpsBeforeVrr.had) m.fps = _fpsBeforeVrr.v; else delete m.fps
+                _fpsBeforeVrr = null
+            }
+        }
+        computerModel.setHostProfileSettings(pcIndex, activeSlot, m)
+    }
+    function applyChange(key, v) {
+        if (activeSlot < 0) _writeGlobal(key, v)
+        else _writeProfile(key, v)
+        reload()
+    }
+    function resetAll() {
+        if (activeSlot < 0) return
+        computerModel.setHostProfileSettings(pcIndex, activeSlot, {})
+        _fpsBeforeVrr = null
+        reload()
+    }
+
+    // ── The popup ──
     modal: true
     dim: true
-    focus: true                       // grab keyboard/gamepad focus when shown
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-    anchors.centerIn: Overlay.overlay
-    // Same widening, and the same measurement, as AppSettingsDialog — read the note there.
-    // This dialog's own worst row is Display mode, four pills with "Global · Borderless"
-    // in the first: 425 px of controls against the per-game dialog's 574.
-    width: dlg._px(960)
-    padding: dlg._px(0)
+    focus: true
+    // B is the dialog's own key (it closes, cancels or goes back, by zone), so no CloseOnEscape:
+    // Qt would take Esc as a shortcut before the dialog saw it.
+    closePolicy: (_moving || zone === "sort" || sheet.editing) ? Popup.NoAutoClose : Popup.CloseOnPressOutside
+    parent: Overlay.overlay
+    anchors.centerIn: parent
+    width: parent ? parent.width - _px(64) : _px(1200)
+    height: parent ? parent.height - _px(56) : _px(800)
+    padding: 0
 
-    Overlay.modal: Rectangle { color: "#cc000000" }
-
+    Overlay.modal: Rectangle { color: Theme.scrim }
     background: Rectangle {
         color: Theme.card
         radius: dlg._px(14)
@@ -186,1007 +338,675 @@ Popup {
         border.width: 1
     }
 
-    onOpened: {
-        // Read once per opening, not per row: Settings cannot be reached from here, so
-        // the global values cannot change while this dialog is up.
-        if (computerModel) _globalValues = computerModel.globalLabels()
-        if (_editing)          profileTabs.forceActiveFocus()
-        else if (_hasProfiles) offBtn.forceActiveFocus()
-        else                   addBtn.forceActiveFocus()
-    }
-
-    function _idxByVal(arr, v) {
-        var i = arr.indexOf(v)
-        return i > 0 ? i : 0
-    }
-
-    function _refreshTabs() {
-        var labels = []
-        for (var i = 0; i < profileCount; i++)
-            labels.push(computerModel.hostProfileName(pcIndex, i))
-        _tabLabels = labels
-    }
-
-    // Reads the host's profile state and (re)loads the whole dialog.
-    function reload() {
-        if (!computerModel || pcIndex < 0) return
-        profileCount = computerModel.hostProfileCount(pcIndex)
-        _refreshTabs()
-        if (profileCount > 0) {
-            editingSlot = computerModel.hostActiveProfile(pcIndex)   // -1 == OFF
-            // Cursor: the active pill if any, else the first (so OFF still has
-            // a sensible landing spot when you navigate into the tabs).
-            profileTabs.currentIndex = editingSlot >= 0 ? editingSlot : 0
-            if (editingSlot >= 0) loadSlot(editingSlot)
-        } else {
-            editingSlot = -1
-        }
-    }
-
-    function loadSlot(slot) {
-        if (slot < 0) return
-        _loading = true
-        nameField.text = computerModel.hostProfileName(pcIndex, slot)
-        var ov = computerModel.hostProfileSettings(pcIndex, slot)
-        // Resolution is tri-state: Global (0) / preset (>0) / custom (-1 + _customRes*).
-        _customResW = 0; _customResH = 0
-        if (ov.width !== undefined) {
-            // ⚠️ Matched on the pair, not by width — see the same spot in
-            // AppSettingsDialog.qml for what a native 2560x1600 did to indexOf().
-            var rpi = -1
-            for (var ri = 1; ri < _resW.length; ri++) {
-                if (_resW[ri] === ov.width && _resH[ri] === ov.height) {
-                    rpi = ri
-                    break
-                }
-            }
-            if (rpi > 0) {
-                resSel.currentIndex = rpi
-            } else {
-                resSel.currentIndex = -1
-                _customResW = ov.width
-                _customResH = ov.height
-            }
-        } else {
-            resSel.currentIndex = 0
-        }
-        // Frame rate is tri-state exactly like resolution: Global (0) / listed (>0) /
-        // custom (-1 + _customFps).
-        _customFps = 0
-        if (ov.fps !== undefined) {
-            var fpi = _fpsVals.indexOf(ov.fps)
-            if (fpi > 0) {
-                fpsSel.currentIndex = fpi
-            } else {
-                fpsSel.currentIndex = -1
-                _customFps = ov.fps
-            }
-        } else {
-            fpsSel.currentIndex = 0
-        }
-        hdrSel.currentIndex   = (ov.hdr !== undefined) ? (ov.hdr ? 1 : 2) : 0
-        codecSel.currentIndex = (ov.codec !== undefined) ? _idxByVal(_codecVals, ov.codec) : 0
-        fpSel.currentIndex    = (ov.framepacing !== undefined) ? _idxByVal(_fpVals, ov.framepacing) : 0
-        audSel.currentIndex   = (ov.audio !== undefined) ? _idxByVal(_audVals, ov.audio) : 0
-        hueSel.currentIndex   = (ov.hue !== undefined) ? (ov.hue ? 1 : 2) : 0
-        linkSel.currentIndex  = (ov.matchlink !== undefined) ? (ov.matchlink ? 1 : 2) : 0
-        waitGameSel.currentIndex = (ov.waitgame !== undefined) ? (ov.waitgame ? 1 : 2) : 0
-        dmSel.currentIndex    = (ov.displaymode !== undefined) ? _idxByVal(_dmVals, ov.displaymode) : 0
-        vsyncSel.currentIndex = (ov.vsync !== undefined) ? (ov.vsync ? 1 : 2) : 0
-        fracVsyncSel.currentIndex = (ov.fractionalvsync !== undefined) ? (ov.fractionalvsync ? 1 : 2) : 0
-        _bitrateOverridden = (ov.bitrate !== undefined && ov.bitrate >= bitrateSlider.from)
-        bitrateSlider.value = _bitrateOverridden ? ov.bitrate
-                            : Math.max(bitrateSlider.from, StreamingPreferences.bitrateKbps)
-        _loading = false
-    }
-
-    function saveOverride() {
-        if (_loading || editingSlot < 0) return
-        var m = {}
-        if (_customResW > 0)              { m.width = _customResW; m.height = _customResH }
-        else if (resSel.currentIndex > 0) { m.width = _resW[resSel.currentIndex]; m.height = _resH[resSel.currentIndex] }
-        if (_customFps > 0)               m.fps = _customFps
-        else if (fpsSel.currentIndex > 0) m.fps = _fpsVals[fpsSel.currentIndex]
-        if (_bitrateOverridden && bitrateSlider.value >= bitrateSlider.from)
-                                       m.bitrate = Math.round(bitrateSlider.value)
-        if (hdrSel.currentIndex > 0)   m.hdr = (hdrSel.currentIndex === 1)
-        if (codecSel.currentIndex > 0) m.codec = _codecVals[codecSel.currentIndex]
-        if (fpSel.currentIndex > 0)    m.framepacing = _fpVals[fpSel.currentIndex]
-        if (audSel.currentIndex > 0)   m.audio = _audVals[audSel.currentIndex]
-        if (hueSel.currentIndex > 0)   m.hue = (hueSel.currentIndex === 1)
-        if (linkSel.currentIndex > 0)  m.matchlink = (linkSel.currentIndex === 1)
-        if (waitGameSel.currentIndex > 0) m.waitgame = (waitGameSel.currentIndex === 1)
-        if (dmSel.currentIndex > 0)    m.displaymode = _dmVals[dmSel.currentIndex]
-        // ⚠️ Saved even when the row is greyed out, exactly like Frame pacing under a
-        // V-Sync it does not have: the profile keeps the choice it was given, and it
-        // starts acting the day the display mode above it becomes Fullscreen. Dropping
-        // it here would silently rewrite the profile the moment the condition lapsed.
-        if (vsyncSel.currentIndex > 0) m.vsync = (vsyncSel.currentIndex === 1)
-        // Same rule again, one level further down the chain: kept even while the row is
-        // greyed, so turning V-Sync or Frame pacing back on restores the choice the
-        // profile was given instead of a silently rewritten one.
-        if (fracVsyncSel.currentIndex > 0) m.fractionalvsync = (fracVsyncSel.currentIndex === 1)
-        computerModel.setHostProfileSettings(pcIndex, editingSlot, m)
-    }
-
-    function saveName() {
-        if (_loading || editingSlot < 0) return
-        computerModel.setHostProfileName(pcIndex, editingSlot, nameField.text)
-        _refreshTabs()
-    }
-
-    function selectSlot(slot) {
-        if (slot < 0 || slot >= profileCount) return
-        editingSlot = slot
-        profileTabs.currentIndex = slot
-        computerModel.setHostActiveProfile(pcIndex, slot)
-        loadSlot(slot)
-    }
-
-    // "OFF": no profile active — the host falls back to the global settings.
-    // Profiles are kept; only the active selection is cleared (cursor unchanged).
-    function selectOff() {
-        editingSlot = -1
-        computerModel.setHostActiveProfile(pcIndex, -1)
-    }
-
-    function addProfile() {
-        if (!computerModel || pcIndex < 0) return
-        var slot = computerModel.addHostProfile(pcIndex)
-        if (slot < 0) return
-        computerModel.setHostActiveProfile(pcIndex, slot)
+    onAboutToShow: {
         reload()
-        // Keep focus on the tabs (not the text field) so pad navigation stays sane.
-        Qt.callLater(function() { profileTabs.forceActiveFocus() })
+        zone = "side"
+        _movingCreated = -1
+        _fpsBeforeVrr = null
+        sideIdx = activeSlot >= 0 ? Math.max(2, _orderCreated.indexOf(_activeCreated) + 2) : 1
+        sheet.idx = 0
+        sheet.editing = false
+        sheet.toTop()
+    }
+    onOpened: root.forceActiveFocus()
+    onClosed: { drop(true); zone = "side" }
+
+    Timer { id: toastTimer; interval: 1800; onTriggered: dlg._toast = "" }
+
+    // One prompt, as in the status bar: the button and what it does here.
+    component Prompt: Item {
+        id: prompt
+        property string buttonKey: ""
+        property string keyLabel: ""
+        property string action: ""
+        property bool clickable: false
+        signal clicked()
+        implicitWidth: pr.implicitWidth
+        // As tall as the key chip even when there is none ("▲▼ Move"): the footer Row lines its
+        // items up by the top, so a prompt of text alone sat higher than its neighbours.
+        implicitHeight: Math.max(pr.implicitHeight, dlg._px(26))
+        Row {
+            id: pr
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: dlg._px(9)
+            ActionHint {
+                visible: prompt.buttonKey.length > 0 || prompt.keyLabel.length > 0
+                anchors.verticalCenter: parent.verticalCenter
+                buttonKey: prompt.buttonKey
+                keyLabel: prompt.keyLabel
+                size: dlg._px(26)
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: prompt.action
+                color: Theme.text
+                font.family: Theme.family
+                font.pixelSize: dlg._px(16)
+            }
+        }
+        MouseArea {
+            anchors.fill: parent
+            anchors.margins: -dlg._px(6)
+            enabled: prompt.clickable
+            cursorShape: Qt.PointingHandCursor
+            onClicked: prompt.clicked()
+        }
     }
 
-    function removeProfile() {
-        if (editingSlot < 0) return
-        computerModel.removeHostProfile(pcIndex, editingSlot)
-        reload()
-        Qt.callLater(function() {
-            if (_editing)          profileTabs.forceActiveFocus()
-            else if (_hasProfiles) offBtn.forceActiveFocus()
-            else                   addBtn.forceActiveFocus()
-        })
-    }
+    contentItem: Item {
+        id: root
+        focus: true
 
-    function setBitrateGlobal() {
-        _bitrateOverridden = false
-        bitrateSlider.value = Math.max(bitrateSlider.from, StreamingPreferences.bitrateKbps)
-        saveOverride()
-    }
-    function setBitrateOverride() {
-        if (_loading) return
-        if (!_bitrateOverridden) _bitrateOverridden = true
-        saveOverride()
-    }
+        Keys.onPressed: function(e) {
+            var k = e.key
+            var A = k === Qt.Key_Return || k === Qt.Key_Enter || k === Qt.Key_Space
+            var B = k === Qt.Key_Escape
+            var up = k === Qt.Key_Up || k === Qt.Key_Backtab || (k === Qt.Key_Tab && (e.modifiers & Qt.ShiftModifier))
+            var down = !up && (k === Qt.Key_Down || k === Qt.Key_Tab)
+            // Everything is taken: the dialog is modal, and a Y that got through would reach
+            // main.qml, which opens Settings on it.
+            e.accepted = true
 
-    function resetAll() {
-        if (editingSlot < 0) return
-        computerModel.setHostProfileSettings(pcIndex, editingSlot, {})
-        loadSlot(editingSlot)
-    }
+            if (dlg.zone === "sort") {
+                if (up) dlg.sortIdx = Math.max(0, dlg.sortIdx - 1)
+                else if (down) dlg.sortIdx = Math.min(2, dlg.sortIdx + 1)
+                else if (A) dlg.chooseSort(dlg.sortIdx)
+                else if (B) dlg.zone = "side"
+                return
+            }
+            if (dlg._moving) {
+                var pos = dlg._orderCreated.indexOf(dlg._movingCreated)
+                if (up) dlg._moveTo(pos - 1)
+                else if (down) dlg._moveTo(pos + 1)
+                else if (A || k === Qt.Key_F19 || k === Qt.Key_M) dlg.drop(true)
+                else if (B) dlg.drop(false)
+                return
+            }
+            if (dlg.zone === "sheet") {
+                if (sheet.handleKey(e)) return
+                if (k === Qt.Key_Left) dlg.zone = "side"
+                else if ((k === Qt.Key_Menu || k === Qt.Key_X) && dlg.activeSlot >= 0 && sheet.changes > 0) resetConfirm.open()
+                else if (B) dlg.close()
+                return
+            }
+            // The sidebar.
+            if (up) dlg.sideIdx = Math.max(0, dlg.sideIdx - 1)
+            else if (down) dlg.sideIdx = Math.min(dlg._addIdx, dlg.sideIdx + 1)
+            else if (k === Qt.Key_Right) dlg.zone = "sheet"
+            else if (A) dlg.activateSide()
+            else if (k === Qt.Key_F19 || k === Qt.Key_M) dlg.pick()
+            else if (k === Qt.Key_F18 || k === Qt.Key_W) { dlg.sideIdx = 0; dlg.openSort() }
+            else if ((k === Qt.Key_Menu || k === Qt.Key_X) && dlg._onProfile) dlg.renameProfile(dlg._slotAt(dlg.sideIdx))
+            else if ((k === Qt.Key_Hangup || k === Qt.Key_Y) && dlg._onProfile) dlg.askRemoveProfile(dlg._slotAt(dlg.sideIdx))
+            else if (B) dlg.close()
+        }
 
-    contentItem: ColumnLayout {
-        spacing: dlg._px(0)
-
-        // ── Header (title + host name inline) ───────────────────────────────
+        // ── Header ──
         Item {
-            Layout.fillWidth: true
-            Layout.preferredHeight: dlg._px(44)
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: dlg._padX
-                anchors.rightMargin: dlg._padX
+            id: head
+            width: parent.width; height: dlg._px(58)
+            Row {
+                x: dlg._px(28); anchors.verticalCenter: parent.verticalCenter
                 spacing: dlg._px(12)
                 Image {
-                    source: "qrc:/res/tune.svg"
+                    anchors.verticalCenter: parent.verticalCenter
+                    source: Theme.light ? "qrc:/res/tune_dark.svg" : "qrc:/res/tune.svg"
                     sourceSize.width: 22; sourceSize.height: 22
-                    Layout.preferredWidth: dlg._px(22); Layout.preferredHeight: dlg._px(22)
+                    width: dlg._px(22); height: dlg._px(22)
                 }
-                Label {
+                Text {
+                    id: htitle
+                    anchors.verticalCenter: parent.verticalCenter
                     text: qsTr("Host profiles")
-                    font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontTitle); font.bold: true
-                    color: dlg._text
+                    color: Theme.text
+                    font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontTitle); font.bold: true
                 }
-                Label {
+                Text {
+                    anchors.baseline: htitle.baseline
                     text: dlg.hostName
-                    font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall)
-                    color: dlg._dim; elide: Text.ElideRight
-                    Layout.fillWidth: true
-                    Layout.alignment: Qt.AlignVCenter
+                    color: Theme.text2
+                    font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontSmall)
                 }
             }
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
         }
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.line }
 
-        // ── Profile bar: tabs + Add ─────────────────────────────────────────
+        // ── Sidebar ──
         Item {
-            Layout.fillWidth: true
-            Layout.preferredHeight: dlg._rowH
-            Label {
-                anchors.left: parent.left; anchors.leftMargin: dlg._padX
-                anchors.verticalCenter: parent.verticalCenter
-                text: qsTr("Profile")
-                font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontBody); font.bold: true
-                color: dlg._text
-            }
-            Row {
-                anchors.right: parent.right; anchors.rightMargin: dlg._padX
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: dlg._px(10)
+            id: side
+            y: head.height
+            width: dlg._px(340); height: parent.height - y - foot.height
+            Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line }
 
-                // "OFF" pill — leftmost. Selecting it deactivates all profiles
-                // (host falls back to the global settings). Styled like one
-                // SegmentedSelector pill, mirroring the others.
-                FocusScope {
-                    id: offBtn
-                    activeFocusOnTab: true
-                    anchors.verticalCenter: parent.verticalCenter
-                    property bool selected: dlg.editingSlot < 0
-                    implicitHeight: dlg._tabH
-                    implicitWidth: offPill.implicitWidth + 8
-                    width: implicitWidth; height: dlg._tabH
+            Flickable {
+                id: sideFlick
+                x: dlg._px(10); y: dlg._px(16)
+                width: parent.width - dlg._px(20); height: parent.height - dlg._px(32)
+                clip: true
+                contentHeight: dlg._sideY(dlg._addIdx) + dlg._btnH + dlg._px(8)
+                boundsBehavior: Flickable.StopAtBounds
+                Behavior on contentY { enabled: !Theme.reduceAnimations && !sideFlick.moving
+                                       NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+                function follow() {
+                    var top = dlg._sideY(dlg.sideIdx) - dlg._px(12)
+                    var bot = dlg._sideY(dlg.sideIdx) + dlg._sideH(dlg.sideIdx) + dlg._px(12)
+                    if (top < contentY) contentY = Math.max(0, top)
+                    else if (bot > contentY + height) contentY = Math.min(Math.max(0, contentHeight - height), bot - height)
+                }
+                Connections { target: dlg; function onSideIdxChanged() { sideFlick.follow() } }
 
+                Item {
+                    id: sideContent
+                    width: sideFlick.width
+                    height: sideFlick.contentHeight
+
+                    // With the cursor on the sheet the frame below stays as a quiet mark of where it
+                    // was, but only on an entry that draws nothing of its own: on Sort, + Add a profile
+                    // or the profile in use it sat 4 px outside their frame, two borders side by side.
+                    readonly property bool _sideOwnFrame: dlg.sideIdx === 0 || dlg.sideIdx === dlg._addIdx
+                                                         || (dlg.sideIdx === 1 && dlg.activeSlot < 0)
+                                                         || (dlg._onProfile && dlg.activeSlot >= 0 && dlg._slotAt(dlg.sideIdx) === dlg.activeSlot)
+
+                    // The cursor: one frame that glides (FocusFrame's radius and border).
                     Rectangle {
-                        anchors.fill: parent
-                        radius: dlg._px(8)
-                        color: Qt.tint(Theme.card, Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.07))
-                        border.color: offBtn.activeFocus ? dlg._accent : Theme.line
-                        border.width: offBtn.activeFocus ? 3 : 1
+                        visible: !dlg._moving && (here || !sideContent._sideOwnFrame)
+                        x: dlg._px(2); width: parent.width - dlg._px(4)
+                        y: dlg._sideY(dlg.sideIdx); height: dlg._sideH(dlg.sideIdx)
+                        radius: dlg._px(6)
+                        readonly property bool here: dlg.zone === "side" || dlg.zone === "sort"
+                        color: here ? Qt.rgba(Theme.accentFill.r, Theme.accentFill.g, Theme.accentFill.b, 0.22)
+                                    : Qt.rgba(Theme.tintBase.r, Theme.tintBase.g, Theme.tintBase.b, 0.05)
+                        border.width: here ? dlg._px(2) : 1
+                        border.color: here ? Theme.accentFill : Theme.lineHigh
+                        Behavior on y { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                        Behavior on height { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                        Behavior on color { enabled: !Theme.reduceAnimations; ColorAnimation { duration: 180 } }
                     }
+
+                    // Sort
                     Item {
-                        id: offPill
-                        anchors.centerIn: parent
-                        implicitWidth: offLabel.implicitWidth + dlg._px(28)
-                        implicitHeight: dlg._px(30)
-                        width: implicitWidth; height: 30
+                        x: dlg._px(6); width: parent.width - dlg._px(12); height: dlg._btnH; z: 1
                         Rectangle {
-                            anchors.fill: parent; anchors.margins: 2; radius: dlg._px(5)
-                            color: offBtn.selected ? dlg._accent : "transparent"
+                            anchors.fill: parent; radius: dlg._px(8)
+                            color: Qt.rgba(Theme.tintBase.r, Theme.tintBase.g, Theme.tintBase.b, 0.06)
+                            border.width: 1; border.color: Theme.lineHigh
+                            visible: !(dlg.zone !== "sheet" && dlg.sideIdx === 0)
                         }
-                        Label {
-                            id: offLabel
-                            anchors.centerIn: parent
-                            text: qsTr("Off")
-                            color: offBtn.selected ? Theme.onAccent : Theme.text2
-                            font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall); font.bold: offBtn.selected
+                        Row {
+                            x: dlg._px(14); anchors.verticalCenter: parent.verticalCenter; spacing: dlg._px(8)
+                            Text { anchors.verticalCenter: parent.verticalCenter; text: "⇅"; color: Theme.text2
+                                   font.pixelSize: dlg._px(15) }
+                            Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("Sort"); color: Theme.text2
+                                   font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontBody) }
+                            Text {
+                                id: sortName
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: dlg._sortNames[dlg.sortMode]
+                                color: Theme.text
+                                font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontBody); font.bold: true
+                                Behavior on text {
+                                    enabled: !Theme.reduceAnimations
+                                    SequentialAnimation {
+                                        NumberAnimation { target: sortName; property: "opacity"; to: 0; duration: 90 }
+                                        PropertyAction {}
+                                        NumberAnimation { target: sortName; property: "opacity"; to: 1; duration: 140 }
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            anchors.right: parent.right; anchors.rightMargin: dlg._px(14)
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "▾"; color: Theme.text2; font.pixelSize: dlg._px(13)
+                            rotation: dlg.zone === "sort" ? 180 : 0
+                            Behavior on rotation { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 160 } }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: { if (dlg._moving) return; dlg.sideIdx = 0; dlg.openSort() }
                         }
                     }
-                    MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: { offBtn.forceActiveFocus(); dlg.selectOff() }
+
+                    // Global
+                    Item {
+                        id: gRow
+                        x: dlg._px(6); y: dlg._px(58); width: parent.width - dlg._px(12); height: dlg._rowH; z: 1
+                        readonly property bool act: dlg.activeSlot < 0
+                        Rectangle {
+                            anchors.fill: parent; radius: dlg._px(6)
+                            visible: gRow.act && !(dlg.zone !== "sheet" && dlg.sideIdx === 1)
+                            color: Qt.rgba(Theme.accentFill.r, Theme.accentFill.g, Theme.accentFill.b, 0.14)
+                            border.width: 1
+                            border.color: Qt.rgba(Theme.accentFill.r, Theme.accentFill.g, Theme.accentFill.b, 0.55)
+                        }
+                        Rectangle {
+                            visible: gRow.act
+                            x: dlg._px(14); anchors.verticalCenter: parent.verticalCenter
+                            width: dlg._px(7); height: width; radius: width / 2; color: Theme.ink
+                        }
+                        Column {
+                            x: dlg._px(30); anchors.verticalCenter: parent.verticalCenter; spacing: dlg._px(2)
+                            Text { text: qsTr("Global"); color: Theme.text
+                                   font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontBody); font.bold: true }
+                            Text { text: qsTr("Your settings"); color: Theme.text3
+                                   font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontSmall) }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: { if (dlg._moving) return; dlg.zone = "side"; dlg.sideIdx = 1; dlg.selectGlobal() }
+                        }
                     }
-                    Keys.onReturnPressed: dlg.selectOff()
-                    Keys.onEnterPressed:  dlg.selectOff()
-                    Keys.onSpacePressed:  dlg.selectOff()
-                    KeyNavigation.right: dlg._hasProfiles ? profileTabs : addBtn
-                    KeyNavigation.down: dlg._editing ? nameField : addBtn
-                }
+                    Rectangle { y: dlg._px(124); x: dlg._px(16); width: parent.width - dlg._px(32); height: 1; color: Theme.line }
 
-                // Profile pills — each its own separate button (not one block),
-                // matching the Off pill. One focusable element; ◀/▶ move between
-                // pills (and activate them); the active pill is green.
-                FocusScope {
-                    id: profileTabs
-                    visible: dlg._hasProfiles
-                    anchors.verticalCenter: parent.verticalCenter
-                    activeFocusOnTab: true
-                    height: dlg._tabH
-                    property var labels: dlg._tabLabels
-                    property int currentIndex: 0
-                    signal activated(int index)
-                    implicitWidth: tabsRow.implicitWidth
-                    width: implicitWidth
+                    // The profiles. Keyed by creation, so a new order glides them instead of redrawing.
+                    Repeater {
+                        model: profModel
+                        delegate: Item {
+                            id: pd
+                            required property int created
+                            readonly property var inf: dlg._info[created] || ({ slot: -1, name: "", n: 0 })
+                            readonly property int pos: dlg._orderCreated.indexOf(created)
+                            readonly property bool foc: dlg.zone !== "sheet" && !dlg._moving && dlg.sideIdx === pos + 2
+                            readonly property bool act: dlg.activeSlot === inf.slot
+                            readonly property bool lifted: dlg._movingCreated === created
+                            x: dlg._px(6); width: sideContent.width - dlg._px(12); height: dlg._rowH
+                            y: dlg._listTop + Math.max(0, pos) * dlg._rowH
+                            z: lifted ? 3 : 1
+                            Behavior on y {
+                                enabled: !Theme.reduceAnimations
+                                SequentialAnimation {
+                                    // A new sort cascades from the top; a profile being carried just moves.
+                                    PauseAnimation { duration: dlg._moving ? 0 : Math.min(6, Math.max(0, pd.pos)) * 28 }
+                                    NumberAnimation { duration: dlg._moving ? 150 : 300; easing.type: Easing.OutCubic }
+                                }
+                            }
+                            opacity: 0
+                            scale: 0.96
+                            Component.onCompleted: { opacity = 1; scale = 1 }
+                            Behavior on opacity { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 220 } }
+                            Behavior on scale { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 260; easing.type: Easing.OutBack } }
 
-                    Row {
-                        id: tabsRow
-                        spacing: dlg._px(10)
-                        Repeater {
-                            model: profileTabs.labels
-                            delegate: Rectangle {
-                                id: ptTile
-                                width: ptLabel.implicitWidth + dlg._px(28)
-                                height: dlg._tabH
-                                radius: dlg._px(8)
-                                color: Qt.tint(Theme.card, Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.07))
-                                property bool _active: index === dlg.editingSlot
-                                property bool _cursor: profileTabs.activeFocus && index === profileTabs.currentIndex
-                                border.color: _cursor ? dlg._accent : Theme.line
-                                border.width: _cursor ? 3 : 1
+                            Rectangle {
+                                anchors.fill: parent; radius: dlg._px(6)
+                                visible: (pd.act && !pd.foc) || pd.lifted
+                                color: pd.lifted ? Theme.cardHigh
+                                                 : Qt.rgba(Theme.accentFill.r, Theme.accentFill.g, Theme.accentFill.b, 0.14)
+                                border.width: pd.lifted ? dlg._px(2) : 1
+                                border.color: pd.lifted ? Theme.accentFill
+                                                        : Qt.rgba(Theme.accentFill.r, Theme.accentFill.g, Theme.accentFill.b, 0.55)
+                                scale: pd.lifted ? 1.04 : 1
+                                Behavior on scale { enabled: !Theme.reduceAnimations
+                                                    NumberAnimation { duration: 180; easing.type: Easing.OutBack; easing.overshoot: 2.2 } }
                                 Rectangle {
-                                    anchors.fill: parent; anchors.margins: 2; radius: dlg._px(5)
-                                    color: ptTile._active ? dlg._accent : "transparent"
-                                }
-                                Label {
-                                    id: ptLabel
-                                    anchors.centerIn: parent
-                                    text: modelData
-                                    color: ptTile._active ? Theme.onAccent : Theme.text2
-                                    font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall); font.bold: ptTile._active
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        profileTabs.forceActiveFocus()
-                                        profileTabs.currentIndex = index
-                                        profileTabs.activated(index)
-                                    }
+                                    visible: pd.lifted; z: -1
+                                    anchors.fill: parent; anchors.topMargin: dlg._px(6); anchors.bottomMargin: -dlg._px(6)
+                                    radius: dlg._px(6); color: "#45000000"
                                 }
                             }
-                        }
-                    }
-
-                    onActivated: dlg.selectSlot(currentIndex)
-                    // ◀/▶ move the cursor only — they do NOT activate. A profile is
-                    // activated solely by A (Return/Enter/Space) or a click.
-                    Keys.onLeftPressed: {
-                        if (currentIndex > 0) { currentIndex--; event.accepted = true }
-                        else event.accepted = false
-                    }
-                    Keys.onRightPressed: {
-                        if (currentIndex < labels.length - 1) { currentIndex++; event.accepted = true }
-                        else event.accepted = false
-                    }
-                    Keys.onReturnPressed: activated(currentIndex)
-                    Keys.onEnterPressed:  activated(currentIndex)
-                    Keys.onSpacePressed:  activated(currentIndex)
-                    KeyNavigation.left: offBtn
-                    KeyNavigation.right: addBtn
-                    KeyNavigation.down: dlg._editing ? nameField : addBtn
-                }
-
-                // "+ Add" pill — same look/size as the Off pill (just a touch wider).
-                FocusScope {
-                    id: addBtn
-                    activeFocusOnTab: true
-                    enabled: dlg.profileCount < dlg._maxProfiles
-                    opacity: enabled ? 1.0 : 0.4
-                    anchors.verticalCenter: parent.verticalCenter
-                    implicitHeight: dlg._tabH
-                    implicitWidth: addPill.implicitWidth + dlg._px(12)
-                    width: implicitWidth; height: dlg._tabH
-
-                    Rectangle {
-                        anchors.fill: parent
-                        radius: dlg._px(8)
-                        color: Qt.tint(Theme.card, Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.07))
-                        border.color: addBtn.activeFocus ? dlg._accent : Theme.line
-                        border.width: addBtn.activeFocus ? 3 : 1
-                    }
-                    Item {
-                        id: addPill
-                        anchors.centerIn: parent
-                        implicitWidth: addLabel.implicitWidth + dlg._px(28)
-                        implicitHeight: dlg._px(30)
-                        width: implicitWidth; height: 30
-                        Label {
-                            id: addLabel
-                            anchors.centerIn: parent
-                            text: qsTr("+ Add")
-                            color: dlg._accent
-                            font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall); font.bold: true
-                        }
-                    }
-                    MouseArea {
-                        anchors.fill: parent
-                        enabled: addBtn.enabled
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: { addBtn.forceActiveFocus(); dlg.addProfile() }
-                    }
-                    Keys.onReturnPressed: dlg.addProfile()
-                    Keys.onEnterPressed:  dlg.addProfile()
-                    Keys.onSpacePressed:  dlg.addProfile()
-                    KeyNavigation.left: dlg._hasProfiles ? profileTabs : offBtn
-                    KeyNavigation.down: dlg._editing ? nameField : doneBtn
-                }
-            }
-            Rectangle {
-                anchors.bottom: parent.bottom
-                x: dlg._padX; width: parent.width - dlg._padX * 2; height: 1; color: dlg._line
-            }
-        }
-
-        // ── Empty state (no profiles) ───────────────────────────────────────
-        Item {
-            Layout.fillWidth: true
-            Layout.preferredHeight: dlg._px(130)
-            visible: dlg.profileCount === 0
-            Label {
-                anchors.centerIn: parent
-                width: parent.width - dlg._px(80)
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                lineHeight: 1.25
-                text: qsTr("No profiles yet.\nAdd one to override streaming settings for this host\n(e.g. a “docked” 4K profile and a “portable” 1080p profile).")
-                font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall)
-                color: dlg._dim
-            }
-        }
-
-        // ── OFF state (profiles exist but none active) ──────────────────────
-        Item {
-            Layout.fillWidth: true
-            Layout.preferredHeight: dlg._px(130)
-            visible: dlg.profileCount > 0 && !dlg._editing
-            Label {
-                anchors.centerIn: parent
-                width: parent.width - dlg._px(80)
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                lineHeight: 1.25
-                text: qsTr("No profile active — this host uses your global settings.\nSelect a profile above to activate and edit it.")
-                font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall)
-                color: dlg._dim
-            }
-        }
-
-        // ── Name + override rows (only while a profile is selected) ─────────
-        Flickable {
-            id: flick
-            Layout.fillWidth: true
-            visible: dlg._editing
-            Layout.preferredHeight: dlg._editing ? Math.min(
-                (Overlay.overlay ? Overlay.overlay.height - dlg._chromeH : dlg._px(800)),
-                rowsCol.implicitHeight) : 0
-            contentHeight: rowsCol.implicitHeight
-            clip: true
-            interactive: contentHeight > height
-
-            // Always on when there is more below, and drawn rather than left to the
-            // stock one: the point of this bar is to say "there is more" to someone
-            // who cannot see the bottom of the list, and a bar that fades out a second
-            // later says it only to whoever happened to be looking. Off — not merely
-            // faded — when everything already fits, so it never implies hidden rows
-            // that do not exist.
-            ScrollBar.vertical: ScrollBar {
-                id: rowsScrollBar
-                policy: flick.contentHeight > flick.height ? ScrollBar.AlwaysOn
-                                                          : ScrollBar.AlwaysOff
-                width: dlg._px(6)
-                anchors.right: parent.right
-                anchors.rightMargin: dlg._px(7)
-                // Sits inside the _padX gutter, so it never covers a control.
-                contentItem: Rectangle {
-                    radius: width / 2
-                    color: rowsScrollBar.pressed ? dlg._accent : dlg._dim
-                    opacity: rowsScrollBar.pressed ? 1.0 : 0.7
-                }
-                background: Rectangle {
-                    radius: width / 2
-                    color: dlg._line
-                }
-            }
-
-            // Auto-scroll: keep the focused row in view as the D-pad moves down the
-            // list. Without this the cursor walks off the bottom of the clipped
-            // viewport and the rows below "Match host link speed" are selectable but
-            // invisible. Same mechanism as SettingsScreen's tab body — if that one is
-            // ever changed, change this one with it.
-            property Item activeFocusItem: Window.activeFocusItem
-            onActiveFocusItemChanged: {
-                if (!activeFocusItem) return
-                // Only react to focus that belongs to this Flickable: the dialog's
-                // tabs, name field and footer buttons live outside it.
-                var p = activeFocusItem
-                var inside = false
-                while (p) {
-                    if (p === flick) { inside = true; break }
-                    p = p.parent
-                }
-                if (!inside) return
-
-                var margin = 12
-                var pos    = activeFocusItem.mapToItem(rowsCol, 0, 0)
-                var top    = pos.y
-                var bottom = pos.y + activeFocusItem.height
-
-                if (top < contentY + margin) {
-                    contentY = Math.max(0, top - margin)
-                } else if (bottom > contentY + height - margin) {
-                    contentY = Math.min(Math.max(0, contentHeight - height),
-                                        bottom - height + margin)
-                }
-            }
-
-            Column {
-                id: rowsCol
-                width: flick.width
-                spacing: dlg._px(0)
-
-                component SettingRow: Item {
-                    id: row
-                    width: rowsCol.width
-                    // Grows only when a reason is shown, so every other row keeps its height.
-                    height: row.detail.length > 0
-                            ? Math.max(dlg._rowH, labelCol.implicitHeight + dlg._px(20))
-                            : dlg._rowH
-                    property string label: ""
-                    // Optional second line, used to say why a row is greyed out. A locked
-                    // control with no reason given is worse than no lock at all — the user
-                    // is left guessing which other setting is holding it.
-                    property string detail: ""
-                    default property alias content: holder.data
-                    opacity: enabled ? 1.0 : 0.4
-
-                    Column {
-                        id: labelCol
-                        anchors.left: parent.left; anchors.leftMargin: dlg._padX
-                        anchors.right: holder.left; anchors.rightMargin: dlg._px(16)
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: dlg._px(2)
-                        Label {
-                            width: parent.width
-                            text: row.label
-                            font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontBody); font.bold: true
-                            color: dlg._text
-                            elide: Text.ElideRight
-                        }
-                        Label {
-                            width: parent.width
-                            visible: row.detail.length > 0
-                            text: row.detail
-                            font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontCaption)
-                            color: dlg._dim
-                            wrapMode: Text.WordWrap
-                        }
-                    }
-                    Item {
-                        id: holder
-                        anchors.right: parent.right; anchors.rightMargin: dlg._padX
-                        anchors.verticalCenter: parent.verticalCenter
-                        implicitWidth: childrenRect.width
-                        implicitHeight: childrenRect.height
-                    }
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        x: dlg._padX; width: parent.width - dlg._padX * 2; height: 1; color: dlg._line
-                    }
-                }
-
-                // Name (editable, char-limited)
-                Item {
-                    width: rowsCol.width
-                    height: dlg._rowH
-                    Label {
-                        anchors.left: parent.left; anchors.leftMargin: dlg._padX
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("Name")
-                        font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontBody); font.bold: true
-                        color: dlg._text
-                    }
-                    TextField {
-                        id: nameField
-                        anchors.right: parent.right; anchors.rightMargin: dlg._padX
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: dlg._px(320); height: dlg._px(38)
-                        leftPadding: dlg._px(12); rightPadding: dlg._px(12)
-                        maximumLength: dlg._maxNameLen
-                        font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall)
-                        color: dlg._text
-                        selectByMouse: true
-                        background: Rectangle {
-                            radius: dlg._px(9)
-                            color: Theme.ground
-                            border.color: nameField.activeFocus ? dlg._accent : Theme.line
-                            border.width: nameField.activeFocus ? 2 : 1
-                        }
-                        onEditingFinished: dlg.saveName()
-                        KeyNavigation.up: profileTabs
-                        KeyNavigation.down: resSel
-                    }
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        x: dlg._padX; width: parent.width - dlg._padX * 2; height: 1; color: dlg._line
-                    }
-                }
-
-                SettingRow {
-                    label: qsTr("Resolution")
-                    Row {
-                        spacing: dlg._px(12)
-                        SegmentedSelector {
-                            id: resSel; labels: dlg._resLabels
-                            nativeIndices: dlg._resNative
-                            hiddenIndices: dlg._dupIndices(dlg._resLabels, "resolution", currentIndex)
-                            KeyNavigation.up: nameField
-                            KeyNavigation.down: resCustomBtn
-                            KeyNavigation.right: resCustomBtn
-                            // Selecting Global or a preset clears any custom override.
-                            onActivated: { dlg._customResW = 0; dlg._customResH = 0; dlg.saveOverride() }
-                        }
-                        PillButton {
-                            id: resCustomBtn
-                            selected: dlg._customResW > 0
-                            text: selected ? (dlg._customResW + "×" + dlg._customResH) : qsTr("Custom")
-                            onClicked: {
-                                resCustomDialog.initWidth  = dlg._customResW > 0 ? dlg._customResW
-                                    : (resSel.currentIndex > 0 ? dlg._resW[resSel.currentIndex] : StreamingPreferences.width)
-                                resCustomDialog.initHeight = dlg._customResH > 0 ? dlg._customResH
-                                    : (resSel.currentIndex > 0 ? dlg._resH[resSel.currentIndex] : StreamingPreferences.height)
-                                resCustomDialog.open()
+                            Text {
+                                visible: pd.lifted
+                                x: dlg._px(8); anchors.verticalCenter: parent.verticalCenter
+                                text: "⋮⋮"; color: Theme.inkText; font.pixelSize: dlg._px(18); font.letterSpacing: -6
                             }
-                            KeyNavigation.up: resSel
-                            KeyNavigation.down: fpsSel
-                            KeyNavigation.left: resSel
-                        }
-                    }
-                }
-                SettingRow {
-                    label: qsTr("Frame rate")
-                    Row {
-                        spacing: dlg._px(12)
-                        SegmentedSelector {
-                            id: fpsSel; labels: dlg._fpsLabels
-                            nativeIndices: dlg._fpsNative
-                            hiddenIndices: dlg._dupIndices(dlg._fpsLabels, "fps", currentIndex)
-                            KeyNavigation.up: resCustomBtn
-                            KeyNavigation.down: fpsCustomBtn
-                            KeyNavigation.right: fpsCustomBtn
-                            // Selecting Global or a listed value clears any custom override.
-                            onActivated: { dlg._customFps = 0; dlg.saveOverride() }
-                        }
-                        PillButton {
-                            id: fpsCustomBtn
-                            selected: dlg._customFps > 0
-                            text: selected ? String(dlg._customFps) : qsTr("Custom")
-                            onClicked: {
-                                customFpsDialog.initFps = dlg._customFps > 0 ? dlg._customFps
-                                    : (fpsSel.currentIndex > 0 ? dlg._fpsVals[fpsSel.currentIndex]
-                                                               : StreamingPreferences.fps)
-                                customFpsDialog.open()
+                            Rectangle {
+                                visible: pd.act && !pd.lifted
+                                x: dlg._px(14); anchors.verticalCenter: parent.verticalCenter
+                                width: dlg._px(7); height: width; radius: width / 2; color: Theme.ink
                             }
-                            KeyNavigation.up: fpsSel
-                            KeyNavigation.down: bitrateGlobalBtn
-                            KeyNavigation.left: fpsSel
-                        }
-                    }
-                }
-
-                // ── Bitrate: isolated Global pill + Settings-identical slider ───
-                Item {
-                    width: rowsCol.width
-                    height: dlg._rowH
-                    Label {
-                        anchors.left: parent.left; anchors.leftMargin: dlg._padX
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("Bitrate (Mbps)")
-                        font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontBody); font.bold: true
-                        color: dlg._text
-                    }
-
-                    Row {
-                        anchors.right: parent.right; anchors.rightMargin: dlg._padX
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: dlg._px(16)
-
-                        // The twin of the one in AppSettingsDialog — read the note there for
-                        // why forty lines of hand-built pill became this.
-                        PillButton {
-                            id: bitrateGlobalBtn
-                            anchors.verticalCenter: parent.verticalCenter
-                            selected: !dlg._bitrateOverridden
-                            // Bare number, no unit: the row is labelled "Bitrate (Mbps)".
-                            text: dlg._globalText("bitrate")
-                            onClicked: dlg.setBitrateGlobal()
-                            KeyNavigation.up: fpsSel
-                            KeyNavigation.down: bitrateSlider
-                            KeyNavigation.right: bitrateSlider
-                        }
-
-                        // Focus ring + slider — replicates Settings → Video → Video bitrate.
-                        Item {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: dlg._px(240); height: dlg._px(36)
-
-                            Rectangle {   // focus ring (FocusFrame equivalent)
-                                anchors.fill: parent; anchors.margins: -2
-                                radius: dlg._px(6); color: "transparent"
-                                border.color: dlg._accent; border.width: 2
-                                visible: bitrateSlider.activeFocus
+                            Column {
+                                x: dlg._px(30); anchors.verticalCenter: parent.verticalCenter; spacing: dlg._px(2)
+                                width: parent.width - x - dlg._px(36)
+                                Text {
+                                    width: parent.width
+                                    text: pd.inf.name; color: Theme.text; elide: Text.ElideRight
+                                    font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontBody); font.bold: true
+                                }
+                                Text {
+                                    text: pd.inf.n === 0 ? qsTr("No changes") : pd.inf.n === 1 ? qsTr("1 change") : qsTr("%1 changes").arg(pd.inf.n)
+                                    color: pd.inf.n > 0 ? Theme.inkText : Theme.text3
+                                    font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontSmall)
+                                }
+                            }
+                            Column {
+                                visible: pd.lifted
+                                anchors.right: parent.right; anchors.rightMargin: dlg._px(14)
+                                anchors.verticalCenter: parent.verticalCenter
+                                Text { text: "▲"; font.pixelSize: dlg._px(9)
+                                       color: pd.pos > 0 ? Theme.inkText : Qt.rgba(Theme.text3.r, Theme.text3.g, Theme.text3.b, 0.4) }
+                                Text { text: "▼"; font.pixelSize: dlg._px(9)
+                                       color: pd.pos < dlg.profileCount - 1 ? Theme.inkText : Qt.rgba(Theme.text3.r, Theme.text3.g, Theme.text3.b, 0.4) }
                             }
 
-                            Slider {
-                                id: bitrateSlider
+                            // Click = use it. In Custom, a drag carries it (one profile at a time,
+                            // moved for real as it crosses a row, like ▲▼ with R3).
+                            MouseArea {
                                 anchors.fill: parent
-                                from: 500
-                                to: StreamingPreferences.unlockBitrate ? 500000 : 150000
-                                stepSize: 500
-                                snapMode: Slider.SnapAlways
-
-                                onMoved: dlg.setBitrateOverride()
-
-                                property int _accelDir: 0
-                                property int _accelTicks: 0
-                                Timer {
-                                    id: brAccel; interval: 60; repeat: true
-                                    onTriggered: {
-                                        if (bitrateSlider._accelDir === 0) { stop(); return }
-                                        bitrateSlider._accelTicks++
-                                        var mult = Math.min(20, 1 + Math.floor(bitrateSlider._accelTicks / 4))
-                                        var delta = bitrateSlider._accelDir * bitrateSlider.stepSize * mult
-                                        var v = Math.max(bitrateSlider.from, Math.min(bitrateSlider.to, bitrateSlider.value + delta))
-                                        if (v !== bitrateSlider.value) { bitrateSlider.value = v; dlg.setBitrateOverride() }
+                                preventStealing: true
+                                cursorShape: dragging ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                                property real pressY: 0
+                                property bool dragging: false
+                                // A drag ends in a release that Qt also reports as a click: kept until the next press.
+                                property bool dragged: false
+                                onPressed: function(m) { pressY = m.y; dragging = false; dragged = false }
+                                onPositionChanged: function(m) {
+                                    if (!pressed) return
+                                    if (!dragging && dlg.sortMode === 2 && dlg.profileCount > 1
+                                            && Math.abs(m.y - pressY) > dlg._px(8)) {
+                                        dragging = true
+                                        dragged = true
+                                        dlg.zone = "side"
+                                        dlg.sideIdx = pd.pos + 2
+                                        dlg.pick()
+                                    }
+                                    if (dragging) {
+                                        var p = mapToItem(sideContent, m.x, m.y)
+                                        dlg._moveTo(Math.floor((p.y - dlg._listTop) / dlg._rowH))
                                     }
                                 }
-                                function _startAccel(dir) {
-                                    var v = Math.max(from, Math.min(to, value + dir * stepSize))
-                                    if (v !== value) { value = v; dlg.setBitrateOverride() }
-                                    _accelDir = dir; _accelTicks = 0; brAccel.start()
-                                }
-                                function _stopAccel() { _accelDir = 0; _accelTicks = 0; brAccel.stop() }
-                                Keys.onPressed: {
-                                    if (event.isAutoRepeat) { event.accepted = true; return }
-                                    if (event.key === Qt.Key_Left)  { _startAccel(-1); event.accepted = true }
-                                    if (event.key === Qt.Key_Right) { _startAccel(+1); event.accepted = true }
-                                }
-                                Keys.onReleased: {
-                                    if (event.isAutoRepeat) { event.accepted = true; return }
-                                    if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) { _stopAccel(); event.accepted = true }
-                                }
-                                KeyNavigation.up: bitrateGlobalBtn
-                                KeyNavigation.down: hdrSel
-
-                                background: Rectangle {
-                                    x: bitrateSlider.leftPadding
-                                    y: bitrateSlider.topPadding + bitrateSlider.availableHeight / 2 - height / 2
-                                    width: bitrateSlider.availableWidth
-                                    height: dlg._px(3); radius: dlg._px(2)
-                                    color: Theme.text
-                                }
-                                handle: Rectangle {
-                                    x: bitrateSlider.leftPadding + bitrateSlider.visualPosition * (bitrateSlider.availableWidth - width)
-                                    y: bitrateSlider.topPadding + bitrateSlider.availableHeight / 2 - height / 2
-                                    implicitWidth: dlg._px(14); implicitHeight: dlg._px(14); radius: dlg._px(7)
-                                    color: bitrateSlider.pressed ? Qt.lighter(dlg._accent, 1.2)
-                                         : bitrateSlider.hovered ? Qt.lighter(dlg._accent, 1.1)
-                                         :                         dlg._accent
-                                    border.color: dlg._accent; border.width: 1
+                                onReleased: { if (dragging) { dragging = false; dlg.drop(true) } }
+                                onCanceled: { if (dragging) { dragging = false; dlg.drop(true) } }
+                                onClicked: {
+                                    if (dragged || dragging || dlg._moving) return
+                                    dlg.zone = "side"
+                                    dlg.sideIdx = pd.pos + 2
+                                    dlg.selectSlot(pd.inf.slot)
                                 }
                             }
                         }
+                    }
 
-                        Label {
-                            id: brValue
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: dlg._px(78)
-                            text: (bitrateSlider.value / 1000).toFixed(0) + qsTr(" Mbps")
-                            color: dlg._accent
-                            font.family: Theme.family; font.pixelSize: dlg._px(Theme.fontSmall); font.bold: true
-                            horizontalAlignment: Text.AlignRight
+                    // + Add a profile
+                    Item {
+                        x: dlg._px(6); y: dlg._sideY(dlg._addIdx); width: parent.width - dlg._px(12); height: dlg._btnH; z: 1
+                        Behavior on y { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                        Rectangle {
+                            anchors.fill: parent; radius: dlg._px(8)
+                            color: Qt.rgba(Theme.tintBase.r, Theme.tintBase.g, Theme.tintBase.b, 0.06)
+                            border.width: 1; border.color: Theme.lineHigh
+                            visible: !(dlg.zone !== "sheet" && dlg.sideIdx === dlg._addIdx)
+                        }
+                        Text {
+                            anchors.centerIn: parent
+                            text: qsTr("+ Add a profile"); color: Theme.inkText
+                            font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontBody); font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: { if (dlg._moving) return; dlg.zone = "side"; dlg.sideIdx = dlg._addIdx; dlg.addProfile() }
                         }
                     }
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        x: dlg._padX; width: parent.width - dlg._padX * 2; height: 1; color: dlg._line
-                    }
                 }
+            }
 
-                SettingRow {
-                    label: qsTr("HDR")
-                    SegmentedSelector {
-                        id: hdrSel; labels: dlg._hdrLabels
-                        hiddenIndices: dlg._dupIndices(dlg._hdrLabels, "hdr", currentIndex)
-                        KeyNavigation.up: bitrateSlider
-                        KeyNavigation.down: codecSel
-                        onActivated: dlg.saveOverride()
+            // The Sort menu, dropped from the button.
+            Rectangle {
+                id: sortMenu
+                x: sideFlick.x + dlg._px(6); y: sideFlick.y + dlg._px(46) - sideFlick.contentY
+                width: sideFlick.width - dlg._px(12); height: 3 * dlg._rowH + dlg._px(12)
+                radius: dlg._px(8); z: 10
+                color: Theme.cardHigh
+                border.width: 1; border.color: Theme.lineHigh
+                transformOrigin: Item.Top
+                opacity: dlg.zone === "sort" ? 1 : 0
+                scale: dlg.zone === "sort" ? 1 : 0.9
+                visible: opacity > 0
+                Behavior on opacity { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 140 } }
+                Behavior on scale { enabled: !Theme.reduceAnimations
+                                    NumberAnimation { duration: 200; easing.type: Easing.OutBack; easing.overshoot: 1.4 } }
+                Rectangle { z: -1; anchors.fill: parent; anchors.topMargin: dlg._px(10); anchors.bottomMargin: -dlg._px(10)
+                            radius: dlg._px(8); color: "#55000000" }
+                Rectangle {
+                    x: dlg._px(6); width: parent.width - dlg._px(12); height: dlg._rowH; radius: dlg._px(6)
+                    y: dlg._px(6) + dlg.sortIdx * dlg._rowH
+                    color: Qt.rgba(Theme.accentFill.r, Theme.accentFill.g, Theme.accentFill.b, 0.22)
+                    border.width: dlg._px(2); border.color: Theme.accentFill
+                    Behavior on y { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                }
+                Column {
+                    x: dlg._px(6); y: dlg._px(6); width: parent.width - dlg._px(12)
+                    Repeater {
+                        model: 3
+                        Item {
+                            required property int index
+                            width: parent.width; height: dlg._rowH
+                            Text {
+                                x: dlg._px(12); anchors.verticalCenter: parent.verticalCenter
+                                text: parent.index === dlg.sortMode ? "✓" : ""
+                                color: Theme.inkText; font.pixelSize: dlg._px(14)
+                            }
+                            Column {
+                                x: dlg._px(34); anchors.verticalCenter: parent.verticalCenter; spacing: dlg._px(2)
+                                Text { text: dlg._sortNames[parent.parent.index]; color: Theme.text
+                                       font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontBody); font.bold: true }
+                                Text { text: dlg._sortHints[parent.parent.index]; color: Theme.text3
+                                       font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontSmall) }
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: dlg.zone === "sort"
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onEntered: dlg.sortIdx = parent.index
+                                onClicked: dlg.chooseSort(parent.index)
+                            }
+                        }
                     }
                 }
-                SettingRow {
-                    label: qsTr("Video codec")
-                    SegmentedSelector {
-                        id: codecSel; labels: dlg._codecLabels
-                        hiddenIndices: dlg._dupIndices(dlg._codecLabels, "codec", currentIndex)
-                        KeyNavigation.up: hdrSel
-                        KeyNavigation.down: dmSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                // ⚠️ Row order groups by what a setting acts on, not by when it was added:
-                // picture first, then audio, then the network one, then the two that are
-                // about the session around the stream. Within each group the order mirrors
-                // Settings, so there is one order to learn and not two. Anything appended
-                // to the end from now on has to earn its place here as well — and the
-                // KeyNavigation chain below has to be walked end to end when it moves.
-                //
-                // These three are in Settings → Video's own order, which is also dependency
-                // order: V-Sync sits directly above Frame pacing, the row it governs, so a
-                // greyed control never sends you hunting for the reason. Global = follow the
-                // setting in Settings → Video.
-                //
-                // ⚠️ Display mode sits here because Match refresh rate used to follow it and
-                // depended on it. That row is gone as of 5.5.0; this one stays as an override
-                // in its own right, and V-Sync directly above Frame pacing is now the only
-                // live dependency in the group.
-                SettingRow {
-                    label: qsTr("Display mode")
-                    SegmentedSelector {
-                        id: dmSel; labels: dlg._dmLabels
-                        hiddenIndices: dlg._dupIndices(dlg._dmLabels, "displaymode", currentIndex)
-                        KeyNavigation.up: codecSel
-                        KeyNavigation.down: vsyncSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                SettingRow {
-                    label: qsTr("V-Sync")
-                    SegmentedSelector {
-                        id: vsyncSel; labels: dlg._vsyncLabels
-                        hiddenIndices: dlg._dupIndices(dlg._vsyncLabels, "vsync", currentIndex)
-                        KeyNavigation.up: dmSel
-                        KeyNavigation.down: fpSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                SettingRow {
-                    label: qsTr("Frame pacing")
-                    enabled: dlg._effVsync
-                    detail: enabled ? "" : qsTr("Needs V-Sync")
-                    SegmentedSelector {
-                        id: fpSel; labels: dlg._fpLabels
-                        hiddenIndices: dlg._dupIndices(dlg._fpLabels, "framepacing", currentIndex)
-                        KeyNavigation.up: vsyncSel
-                        KeyNavigation.down: fracVsyncSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                // Third in the dependency chain, and placed directly under the row it
-                // needs so the greyed control never sends anyone hunting: V-Sync governs
-                // Frame pacing, and the two of them together govern this. _effPacing
-                // already folds V-Sync in, so switching either one off greys this row.
-                //
-                // ⚠️ The detail names the missing condition rather than saying "needs
-                // V-Sync and Frame pacing" always: with V-Sync off, Frame pacing above is
-                // greyed too, and pointing at a greyed row as the thing to fix is a dead
-                // end. Whichever row is still actionable is the one named.
-                //
-                // ⚠️ It is NOT in the per-game panel, and must not be added there — see the
-                // note on AppOverride::hasFractionalVsync. Its conditions live at this
-                // level, so a per-game copy could hold a value it had no way to satisfy.
-                SettingRow {
-                    label: qsTr("Fractional V-Sync")
-                    enabled: Qt.platform.os === "windows" && dlg._effPacing
-                    detail: Qt.platform.os !== "windows" ? qsTr("Requires Windows and the D3D11 renderer")
-                          : enabled ? ""
-                          : (dlg._effVsync ? qsTr("Needs Frame pacing") : qsTr("Needs V-Sync"))
-                    SegmentedSelector {
-                        id: fracVsyncSel; labels: dlg._fracVsyncLabels
-                        hiddenIndices: dlg._dupIndices(dlg._fracVsyncLabels, "fractionalvsync", currentIndex)
-                        KeyNavigation.up: fpSel
-                        KeyNavigation.down: audSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                SettingRow {
-                    label: qsTr("Audio")
-                    SegmentedSelector {
-                        id: audSel; labels: dlg._audLabels
-                        hiddenIndices: dlg._dupIndices(dlg._audLabels, "audio", currentIndex)
-                        KeyNavigation.up: fracVsyncSel
-                        KeyNavigation.down: linkSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                // A profile describes a situation, not just a picture quality: "docked" and
-                // "handheld" want different answers here as much as they want different
-                // resolutions. Global = follow the setting in Settings → Network.
-                SettingRow {
-                    label: qsTr("Match host link speed")
-                    enabled: Qt.platform.os === "windows"
-                    detail: enabled ? "" : qsTr("Requires a Windows client")
-                    SegmentedSelector {
-                        id: linkSel; labels: dlg._linkLabels
-                        hiddenIndices: dlg._dupIndices(dlg._linkLabels, "matchlink", currentIndex)
-                        KeyNavigation.up: audSel
-                        KeyNavigation.down: waitGameSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                // Same reason as the row above: it belongs to a situation. A profile used at the
-                // desk, where the host is an arm's length away, has little to gain from the
-                // wait; one used on a TV in another room does, because the alternative is
-                // looking at that host's desktop rearranging itself.
-                // Global = follow the setting in Settings → Session.
-                SettingRow {
-                    label: qsTr("Wait for the game to appear")
-                    SegmentedSelector {
-                        id: waitGameSel; labels: dlg._waitLabels
-                        hiddenIndices: dlg._dupIndices(dlg._waitLabels, "waitgame", currentIndex)
-                        KeyNavigation.up: linkSel
-                        KeyNavigation.down: hueSel
-                        onActivated: dlg.saveOverride()
-                    }
-                }
-                // Sits with the row above because it belongs to the same context: both are
-                // about what happens around the stream rather than to the picture, and both
-                // live in Settings → Session.
-                SettingRow {
-                    label: qsTr("Philips Hue")
-                    enabled: Qt.platform.os === "windows"
-                    detail: enabled ? "" : qsTr("Requires the Windows Hue Sync desktop app")
-                    SegmentedSelector {
-                        id: hueSel; labels: dlg._hueLabels
-                        hiddenIndices: dlg._dupIndices(dlg._hueLabels, "hue", currentIndex)
-                        KeyNavigation.up: waitGameSel
-                        KeyNavigation.down: removeBtn
-                        onActivated: dlg.saveOverride()
-                    }
-                }
+            }
+            // A click anywhere else closes the menu.
+            MouseArea {
+                anchors.fill: parent
+                z: 9
+                enabled: dlg.zone === "sort"
+                onClicked: dlg.zone = "side"
             }
         }
 
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.line }
-
-        // ── Footer: Remove (left) · Done + Reset to Global (right) ──────────
+        // ── The right side: the level this host streams with ──
         Item {
-            Layout.fillWidth: true
-            Layout.preferredHeight: dlg._px(52)
+            id: panel
+            x: side.width; y: side.y
+            width: parent.width - side.width; height: side.height
 
-            DialogButton {
-                id: removeBtn
-                visible: dlg._editing
-                anchors.left: parent.left; anchors.leftMargin: dlg._padX
-                anchors.verticalCenter: parent.verticalCenter
-                text: qsTr("Remove")
-                danger: true
-                fontSize: 13
-                width: dlg._px(84); height: dlg._tabH
-                onActivated: dlg.removeProfile()
-                KeyNavigation.up: dlg._editing ? hueSel : addBtn
-                KeyNavigation.right: doneBtn
+            Item {
+                id: profHead
+                x: dlg._px(36); width: parent.width - dlg._px(72); height: dlg._px(76)
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    spacing: dlg._px(3)
+                    Text {
+                        id: pname
+                        width: parent.width; elide: Text.ElideRight
+                        text: dlg.activeSlot >= 0 && dlg._info[dlg._activeCreated] ? dlg._info[dlg._activeCreated].name : qsTr("Global")
+                        color: Theme.text
+                        font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontH2); font.bold: true
+                        Behavior on text {
+                            enabled: !Theme.reduceAnimations
+                            SequentialAnimation {
+                                NumberAnimation { target: pname; property: "opacity"; to: 0; duration: 80 }
+                                PropertyAction {}
+                                NumberAnimation { target: pname; property: "opacity"; to: 1; duration: 160 }
+                            }
+                        }
+                    }
+                    Text {
+                        width: parent.width; elide: Text.ElideRight
+                        readonly property int n: sheet.changes
+                        text: dlg.activeSlot < 0
+                              ? qsTr("Your settings, the ones in Settings — every profile starts from them")
+                              : (n === 0 ? qsTr("No changes from Global") : n === 1 ? qsTr("1 change from Global")
+                                         : qsTr("%1 changes from Global").arg(n))
+                        color: Theme.text3
+                        font.family: Theme.family; font.pixelSize: dlg._fpx(Theme.fontSmall)
+                    }
+                }
             }
 
-            Row {
-                anchors.right: parent.right; anchors.rightMargin: dlg._padX
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: dlg._px(8)
+            OverrideSheet {
+                id: sheet
+                x: dlg._px(20); y: profHead.height
+                width: parent.width - dlg._px(40); height: parent.height - y
+                sections: dlg._sections
+                base: dlg._base
+                own: dlg._own
+                isBase: dlg.activeSlot < 0
+                baseName: qsTr("Global")
+                baseCaptions: {
+                    var out = {}
+                    for (var k in dlg._counts) {
+                        var n = dlg._counts[k]
+                        out[k] = n === 1 ? qsTr("1 profile changes it") : qsTr("%1 profiles change it").arg(n)
+                    }
+                    return out
+                }
+                active: dlg.zone === "sheet"
+                onChange: function(key, value) { dlg.applyChange(key, value) }
+                onCustomRequested: function(key) {
+                    if (key === "resolution") {
+                        var r = sheet.eff("resolution")
+                        resCustomDialog.initWidth = r ? r.w : 1920
+                        resCustomDialog.initHeight = r ? r.h : 1080
+                        resCustomDialog.open()
+                    } else {
+                        customFpsDialog.initFps = sheet.eff("fps") || 60
+                        customFpsDialog.open()
+                    }
+                }
+                onPointerEntered: { if (!dlg._moving) dlg.zone = "sheet" }
+            }
+        }
 
-                DialogButton {
-                    id: doneBtn
-                    text: qsTr("Done")
-                    affirmative: true
-                    fontSize: 13
-                    width: dlg._px(76); height: dlg._tabH
-                    onActivated: dlg.close()
-                    KeyNavigation.up: dlg._editing ? hueSel : addBtn
-                    KeyNavigation.left: dlg._editing ? removeBtn : null
-                    KeyNavigation.right: dlg._editing ? resetBtn : null
+        // A short notice above the footer.
+        Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: foot.top; anchors.bottomMargin: dlg._px(14)
+            width: toastText.implicitWidth + dlg._px(32); height: toastText.implicitHeight + dlg._px(18)
+            radius: dlg._px(8)
+            color: Theme.cardHigh; border.width: 1; border.color: Theme.lineHigh
+            opacity: dlg._toast.length ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity { enabled: !Theme.reduceAnimations; NumberAnimation { duration: 160 } }
+            Text { id: toastText; anchors.centerIn: parent; text: dlg._toast; color: Theme.text
+                   font.family: Theme.family; font.pixelSize: dlg._px(16) }
+        }
+
+        // ── Footer: the buttons where the cursor is, as in the status bar ──
+        Item {
+            id: foot
+            anchors.bottom: parent.bottom
+            width: parent.width; height: dlg._px(60)
+            Rectangle { width: parent.width; height: 1; color: Theme.line }
+            Row {
+                id: prompts
+                x: dlg._px(24); anchors.verticalCenter: parent.verticalCenter
+                spacing: dlg._px(20)
+                readonly property bool idleSide: dlg.zone === "side" && !dlg._moving
+                readonly property bool idleSheet: dlg.zone === "sheet" && !sheet.editing
+
+                Prompt { visible: prompts.idleSide && (dlg._onProfile || dlg.sideIdx === 1)
+                         buttonKey: "A"; keyLabel: "Enter"; action: qsTr("Use") }
+                Prompt { visible: prompts.idleSide && dlg.sideIdx === 0; buttonKey: "A"; keyLabel: "Enter"; action: qsTr("Sort") }
+                Prompt { visible: prompts.idleSide && dlg.sideIdx === dlg._addIdx; buttonKey: "A"; keyLabel: "Enter"; action: qsTr("Add") }
+                Prompt { visible: prompts.idleSide && dlg._onProfile && dlg.sortMode === 2 && dlg.profileCount > 1
+                         buttonKey: "RS"; keyLabel: "M"; action: qsTr("Move")
+                         clickable: true; onClicked: dlg.pick() }
+                Prompt { visible: prompts.idleSide && dlg._onProfile; buttonKey: "X"; keyLabel: "X"; action: qsTr("Rename")
+                         clickable: true; onClicked: dlg.renameProfile(dlg._slotAt(dlg.sideIdx)) }
+                Prompt { visible: prompts.idleSide && dlg._onProfile; buttonKey: "Y"; keyLabel: "Y"; action: qsTr("Remove")
+                         clickable: true; onClicked: dlg.askRemoveProfile(dlg._slotAt(dlg.sideIdx)) }
+
+                Prompt { visible: dlg._moving; action: "▲▼  " + qsTr("Move") }
+                Prompt { visible: dlg._moving; buttonKey: "A"; keyLabel: "Enter"; action: qsTr("Place")
+                         clickable: true; onClicked: dlg.drop(true) }
+
+                Prompt { visible: dlg.zone === "sort"; buttonKey: "A"; keyLabel: "Enter"; action: qsTr("Select") }
+
+                Prompt { visible: prompts.idleSheet && sheet.currentEnabled; buttonKey: "A"; keyLabel: "Enter"; action: qsTr("Change") }
+                Prompt { visible: prompts.idleSheet && sheet.currentOver; buttonKey: "Y"; keyLabel: "Y"; action: qsTr("Use Global")
+                         clickable: true; onClicked: dlg.applyChange(sheet.currentKey, undefined) }
+                Prompt { visible: prompts.idleSheet && dlg.activeSlot >= 0 && sheet.changes > 0
+                         buttonKey: "X"; keyLabel: "X"; action: qsTr("Reset all")
+                         clickable: true; onClicked: resetConfirm.open() }
+                Prompt { visible: dlg.zone === "sheet" && SdlGamepadKeyNavigation.scrollAvailable && InputHints.padActive
+                         buttonKey: "RSCROLL"; action: qsTr("Scroll") }
+
+                Prompt { visible: sheet.editing; action: "◀▶  " + (sheet.currentIsSlider ? qsTr("Adjust") : qsTr("Choose")) }
+                Prompt { visible: sheet.editing; buttonKey: "A"; keyLabel: "Enter"; action: qsTr("Confirm")
+                         clickable: true; onClicked: sheet.commitEdit() }
+
+                Prompt {
+                    buttonKey: "B"; keyLabel: "Esc"
+                    action: (dlg._moving || sheet.editing) ? qsTr("Cancel") : dlg.zone === "sort" ? qsTr("Back") : qsTr("Close")
+                    clickable: true
+                    onClicked: {
+                        if (dlg._moving) dlg.drop(false)
+                        else if (sheet.editing) sheet.cancelEdit()
+                        else if (dlg.zone === "sort") dlg.zone = "side"
+                        else dlg.close()
+                    }
                 }
-                DialogButton {
-                    id: resetBtn
-                    visible: dlg._editing
-                    text: qsTr("Reset to Global")
-                    fontSize: 13
-                    width: dlg._px(128); height: dlg._tabH
-                    onActivated: dlg.resetAll()
-                    KeyNavigation.up: hueSel
-                    KeyNavigation.left: doneBtn
-                }
+            }
+            DialogButton {
+                anchors.right: parent.right; anchors.rightMargin: dlg._px(24)
+                anchors.verticalCenter: parent.verticalCenter
+                text: qsTr("Done")
+                affirmative: true
+                fontSize: 13
+                focusPolicy: Qt.NoFocus
+                width: dlg._px(96); height: dlg._px(38)
+                onActivated: dlg.close()
             }
         }
     }
 
-    // Manual resolution entry for the edited profile slot.
+    // ── Child popups. Each gives the keys back to the dialog in onClosed, the last word after
+    //    Qt's own focus hand-over at the end of its exit. ──
     CustomResolutionDialog {
         id: resCustomDialog
-        onAccepted: function(w, h) {
-            dlg._customResW = w
-            dlg._customResH = h
-            resSel.currentIndex = -1
-            dlg.saveOverride()
-        }
+        onAccepted: function(w, h) { sheet._set("resolution", { w: w, h: h }) }
+        onClosed: if (dlg.opened) root.forceActiveFocus()
     }
-
-    // Manual frame-rate entry for the edited profile slot (5.5.0).
     CustomFrameRateDialog {
         id: customFpsDialog
-        onAccepted: function(fps) {
-            dlg._customFps = fps
-            fpsSel.currentIndex = -1
-            dlg.saveOverride()
+        onAccepted: function(fps) { sheet._set("fps", fps) }
+        onClosed: if (dlg.opened) root.forceActiveFocus()
+    }
+    ProfileNameDialog {
+        id: nameDialog
+        property int slot: -1
+        property int created: -1
+        onAccepted: function(name) {
+            dlg.computerModel.setHostProfileName(dlg.pcIndex, slot, name)
+            dlg.reload()
+            // Alphabetical moves a renamed profile: the cursor goes with it.
+            dlg._cursorTo(created)
         }
+        onClosed: if (dlg.opened) root.forceActiveFocus()
+    }
+    NavigableMessageDialog {
+        id: removeConfirm
+        parent: Overlay.overlay
+        property int slot: -1
+        property string pcName: ""
+        headerText: qsTr("REMOVE PROFILE")
+        text: qsTr("Remove the profile '%1'?").arg(pcName)
+        standardButtons: Dialog.Yes | Dialog.No
+        restoreFocus: false
+        onAccepted: dlg.removeProfile(slot)
+        onClosed: if (dlg.opened) root.forceActiveFocus()
+    }
+    NavigableMessageDialog {
+        id: resetConfirm
+        parent: Overlay.overlay
+        headerText: qsTr("RESET ALL")
+        text: qsTr("Give every setting of this profile back to Global?")
+        standardButtons: Dialog.Yes | Dialog.No
+        restoreFocus: false
+        onAccepted: dlg.resetAll()
+        onClosed: if (dlg.opened) root.forceActiveFocus()
     }
 }

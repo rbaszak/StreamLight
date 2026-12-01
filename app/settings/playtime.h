@@ -28,6 +28,8 @@
 // the normalised name, and the readable name is stored as a value inside it.
 
 #include <QDateTime>
+#include <QHash>
+#include <QSet>
 #include <QString>
 
 /**
@@ -128,6 +130,86 @@ public:
      */
     void forgetHost(const QString& hostUuid);
 
+    // ── Pinned games (6.0.0) ─────────────────────────────────────────────────────────────
+    /*
+     * The games the user pinned on this host, which the host page lists under PINNED, right
+     * after Last played. They live here, beside the play time, because they are keyed exactly
+     * the same way and for the same reason: host uuid + the game's NAME, so a pin survives a
+     * reinstall and an apps.json rebuilt with new ids, and a Tailscale clone shares the pins
+     * of the LAN tile it came from.
+     *
+     * ⚠️ One value per host holding the readable names, not a group per game: pins are read
+     * whole on every sort, and a list is one read. It sits in the host node, so forgetHost()
+     * takes it along, and reset() — which clears one game's HOURS — deliberately does not.
+     */
+    /// Normalised names (normaliseGameName) — the form appSortOrder() looks them up in.
+    QSet<QString> pinnedOn(const QString& hostUuid) const;
+    void setPinned(const QString& hostUuid, const QString& appName, bool pinned);
+
+    // ── GAMES / APPS moved by hand (6.1.0) ───────────────────────────────────────────────
+    /*
+     * The entries the user moved to the other tab on this host, which win over the automatic
+     * GAMES / APPS split (isAppsCategory() in nvapp.h). Kept like the pins and for the same
+     * reasons: host uuid + NAME, one list per direction in the host node, so forgetHost()
+     * takes them along.
+     *
+     * Only a departure from the automatic answer is stored: moving an entry back to where it
+     * would land by itself removes it, so a later change to the automatic split still reaches
+     * every entry the user never touched.
+     */
+    /// Normalised name → true when the user put it under APPS, false when under GAMES.
+    QHash<QString, bool> categoryOverridesOn(const QString& hostUuid) const;
+    /// `asApp` is where it goes; `automatic` is where it would go by itself.
+    void setCategoryOverride(const QString& hostUuid, const QString& appName,
+                             bool asApp, bool automatic);
+
+    // ── The host page's last tab (6.3.0) ─────────────────────────────────────────────────
+    /*
+     * ALL, GAMES or APPS — the one the user last chose on this host's page, so the page
+     * reopens there, after Home and after a restart alike. In the host node beside the pins
+     * and the moves, so forgetHost() takes it along and a Tailscale clone shares it.
+     * Only a choice made by hand is stored: the page's own fallbacks (an empty tab, a Remote
+     * Monitor still held) never overwrite it.
+     */
+    /// "all", "games" or "apps"; empty when nothing was ever chosen on this host.
+    QString lastTabOn(const QString& hostUuid) const;
+    void setLastTab(const QString& hostUuid, const QString& tab);
+
+    // ── The Power popup's last choice (8.5.1, issue #51) ─────────────────────────────────
+    /*
+     * What the user last CONFIRMED in the Power popup opened on this host: one mode for the
+     * host and one for this device ("keep", "sleep", "restart", "shutdown"), so the popup
+     * reopens on it instead of "Keep on / Shut down" every time. A pair per host, because what
+     * this device does depends on the host: "host sleeps, this device stays on" is a choice
+     * made about THAT host, and the popup opened with no host (host offline, "+ Add") is there
+     * to switch this device off, so it never reads this. The update boxes are not kept: they
+     * depend on what is pending at that moment. In the host node, so forgetHost() takes it.
+     */
+    /// { host, client }; both empty when nothing was ever confirmed on this host.
+    QStringList powerChoiceOn(const QString& hostUuid) const;
+    void setPowerChoice(const QString& hostUuid, const QString& hostMode, const QString& clientMode);
+
+    // ── How long each game takes to come on screen (7.0.2) ───────────────────────────────
+    /*
+     * The launch screen says "Taking longer than usual" when the game is late. Until 7.0.2
+     * "late" was 20 s for every game, so a title with a slow start — Gears of War: E-Day's
+     * anti-cheat takes ~71 s — got the warning on every launch that was going fine.
+     *
+     * The time is the host's own (GAMESTATE's elapsed_ms when it reports the game ready), kept
+     * for the last kLaunchesKept launches that reached the game, per host uuid + NAME like
+     * everything else here. Its own group per game, not the hours group: reset() clears hours,
+     * not this. A Tailscale clone shares it; forgetHost() takes it along.
+     */
+    void recordLaunchTime(const QString& hostUuid, const QString& appName, qint64 ms);
+    /// When the launch screen should call this game late: the slowest recent launch plus a
+    /// quarter, never earlier than kDefaultSlowLaunchMs (which is also the answer with no history).
+    qint64 slowLaunchAfterMs(const QString& hostUuid, const QString& appName) const;
+
+    static constexpr int    kLaunchesKept        = 5;
+    static constexpr qint64 kDefaultSlowLaunchMs = 20000;
+    /// The host's own wait for a game (StreamTweak's LaunchWatcher). A launch past it timed out.
+    static constexpr qint64 kLaunchCeilingMs     = 90000;
+
     /**
      * Desktop and Steam Big Picture are not games and never accumulate hours.
      *
@@ -149,5 +231,6 @@ private:
     static QString normalise(const QString& appName);
     static QString digest(const QString& normalisedName);
     static QString gameGroup(const QString& hostUuid, const QString& appName);
+    static QString launchGroup(const QString& hostUuid, const QString& appName);
     static QString hostGroup(const QString& hostUuid);
 };

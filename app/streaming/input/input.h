@@ -36,38 +36,15 @@ struct GamepadState {
     short lsX, lsY;
     short rsX, rsY;
     unsigned char lt, rt;
+
+    // DualSense waveform haptics (7.0.0, from Nonary): this pad has a waveform
+    // backend registered under its player index — see dualsensehaptics.h.
+    bool hapticsAttached;
 };
 
-
-struct DualSenseOutputReport{
-    uint8_t validFlag0;
-    uint8_t validFlag1;
-
-    /* For DualShock 4 compatibility mode. */
-    uint8_t motorRight;
-    uint8_t motorLeft;
-
-    /* Audio controls */
-    uint8_t reserved[4];
-    uint8_t muteButtonLed;
-
-    uint8_t powerSaveControl;
-    uint8_t rightTriggerEffectType;
-    uint8_t rightTriggerEffect[DS_EFFECT_PAYLOAD_SIZE];
-    uint8_t leftTriggerEffectType;
-    uint8_t leftTriggerEffect[DS_EFFECT_PAYLOAD_SIZE];
-    uint8_t reserved2[6];
-
-    /* LEDs and lightbar */
-    uint8_t validFlag2;
-    uint8_t reserved3[2];
-    uint8_t lightbarSetup;
-    uint8_t ledBrightness;
-    uint8_t playerLeds;
-    uint8_t lightbarRed;
-    uint8_t lightbarGreen;
-    uint8_t lightbarBlue;
-};
+// DualSenseOutputReport and the adaptive-trigger report builder moved to
+// dualsensetriggers.h with the waveform haptics (7.0.0), as in Nonary's tree.
+#include "dualsensetriggers.h"
 
 // activeGamepadMask is a short, so we're bounded by the number of mask bits
 #define MAX_GAMEPADS 16
@@ -132,6 +109,10 @@ public:
 
     int getAttachedGamepadMask();
 
+    // 8.4.0: Mouse control from the Stream Settings panel, while streaming. Off also ends a
+    // mouse emulation already running, as holding Start again would.
+    void setGamepadMouse(bool on);
+
     void raiseAllKeys();
 
     void notifyMouseLeave();
@@ -195,6 +176,7 @@ private:
         KeyComboPasteText,
         KeyComboTogglePointerRegionLock,
         KeyComboStreamSettings,
+        KeyComboPause,          // = ShortcutManager::KB_PAUSE, appended there too
         KeyComboMax
     };
 
@@ -248,6 +230,7 @@ private:
     // arrival events. Cleared by attachAlreadyConnectedGamepads(), which makes up for them.
     bool m_MissedGamepadArrivals = false;
 
+    bool m_NeedsManualCaptureOnLeave;
     bool m_MouseWasInVideoRegion;
     bool m_PendingMouseButtonsAllUpOnVideoRegionLeave;
     bool m_PointerRegionLockActive;
@@ -255,8 +238,9 @@ private:
 
     int m_GamepadMask;
     GamepadState m_GamepadState[MAX_GAMEPADS];
-    QSet<short> m_KeysDown;
-    bool m_FakeCaptureActive;
+    QSet<uint32_t> m_KeysDown;
+    bool m_FakeMouseCaptureActive;
+    bool m_KeyboardCaptureActive;
     QString m_OldIgnoreDevices;
     QString m_OldIgnoreDevicesExcept;
     QStringList m_IgnoreDeviceGuids;
@@ -273,6 +257,7 @@ private:
 
     // User-configurable gamepad combos (held-button masks). 0 = disabled.
     int m_PadQuitMask;
+    int m_PadPauseMask;
     int m_PadStatsMask;
     int m_PadStreamSettingsMask;
 

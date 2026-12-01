@@ -48,9 +48,26 @@ public:
     using ResponseCallback = std::function<void(const QString&)>;
 
     explicit StreamTweakBridge(QObject* parent = nullptr);
+    ~StreamTweakBridge() override;
 
-    // installUpdates: send SHUTDOWN_UPDATE ("Update and shut down") instead of SHUTDOWN.
-    void sendShutdown(const QString& hostAddress, bool installUpdates = false);
+    // SHUTDOWN, kept for hosts older than StreamTweak 8.6.0, which do not know POWER.
+    // (No SHUTDOWN_UPDATE since 8.8.4: it never installed the updates we report, §120.)
+    void sendShutdown(const QString& hostAddress);
+
+    /**
+     * Host power modes (StreamTweak 8.6.0+).
+     *
+     *  - requestPowerCaps: which modes the host machine supports, read there from the running
+     *    system: {"v":1,"modes":["sleep","hibernate","restart","shutdown"],"wake_lan":bool}.
+     *    "" / "ERR" on an older host — the caller falls back to SHUTDOWN, i.e. to what the
+     *    Power dialog offered before.
+     *
+     *  - sendPower: POWER <mode> [UPDATE]. Authenticated like SHUTDOWN, but the reply is read:
+     *    OK / ERR_UNSUPPORTED / ERR, or "" on timeout.
+     */
+    void requestPowerCaps(const QString& hostAddress, ResponseCallback onResult);
+    void sendPower(const QString& hostAddress, const QString& mode, bool installUpdates,
+                   ResponseCallback onResult);
 
     /**
      * Asynchronously queries the NIC speed from StreamTweak.
@@ -102,6 +119,9 @@ public:
      *    know why we opened it. Fire-and-forget.
      */
     void requestLockState(const QString& hostAddress, ResponseCallback onResult);
+    // GAMEALIVE (StreamTweak 9.2.3+): {v,known,game,running} — whether the last game the host
+    // launched still has a process running. Older hosts answer ERR or nothing.
+    void requestGameAlive(const QString& hostAddress, ResponseCallback onResult);
     void sendUnlockBegin(const QString& hostAddress);
     void sendUnlockEnd(const QString& hostAddress);
 
@@ -160,6 +180,19 @@ public:
     void requestTailscale(const QString& hostAddress, ResponseCallback onResult);
 
     /**
+     * StreamLight 8.0's host section (StreamTweak 10.0.0), both authenticated.
+     *
+     *  - requestHostSection: one of the reads — DASHBOARD, APPS, NVIDIA, or STATS for the
+     *    Dashboard's numbers. A JSON line, or "" / "ERR" on a host older than 10.0.0.
+     *  - sendHostSetting: one of the writes, already validated by the caller —
+     *    "SETAUDIO ON|OFF", "SETAPP <16 hex> ON|OFF", "SETSENTINEL ON|OFF". Replies OK,
+     *    ERR_NO_MANAGEMENT (this device lacks Host management), ERR_UNKNOWN_APP,
+     *    ERR_NO_PROFILE, ERR_UNSUPPORTED, ERR, or "" on timeout.
+     */
+    void requestHostSection(const QString& hostAddress, const QString& verb, ResponseCallback onResult);
+    void sendHostSetting(const QString& hostAddress, const QString& command, ResponseCallback onResult);
+
+    /**
      * Queries the host's bridge capabilities (unauthenticated). Invokes onResult
      * with e.g. "CAPS1 auth=required" / "CAPS1 auth=optional", or "" on legacy
      * hosts (which don't understand CAPS) and on unreachable hosts.
@@ -187,12 +220,35 @@ public:
      */
     void sendSessionDataSync(const QString& hostAddress, const QString& jsonPayload);
 
+    /**
+     * Shared clipboard (StreamTweak 8.7.0, §79), all authenticated. CLIPKEY answers
+     * "KEY <base64>" (the session key, RSA-OAEP for our certificate) or ERR_NOT_ALLOWED;
+     * CLIPSET takes one sealed line; CLIPGET answers "CLIP <seq> <base64>", OWN, EMPTY,
+     * NOTEXT or an ERR_*. See streaming/clipboardsync.h for who calls what, and when.
+     */
+    void requestClipKey(const QString& hostAddress, ResponseCallback onResult);
+    void sendClipSet(const QString& hostAddress, const QString& sealedB64, ResponseCallback onResult);
+    void requestClipGet(const QString& hostAddress, ResponseCallback onResult);
+
+    /**
+     * Blocking authenticated request, for the end of a stream only (final CLIPGET, CLIPEND):
+     * there the Qt event loop is not running and an async socket would never complete.
+     * Returns the reply line, or "" on timeout.
+     */
+    QString requestSync(const QString& hostAddress, const QString& command, int timeoutMs);
+
     static constexpr quint16 BridgePort = 47998;
 
     // Per-request watchdog: how long to wait for a newline-terminated reply
     // before giving up and invoking the callback with an empty string. Generous
     // for a loopback/LAN request that normally completes in a few milliseconds.
     static constexpr int ResponseTimeoutMs = 3000;
+
+    // The longest reply line accepted (6.3.1). The largest real one is a sealed 32 KB clipboard
+    // text, about 45 KB of base64; anything past this is not StreamTweak, and is dropped as no
+    // answer rather than buffered for the whole of the timeout — a peer on the LAN answering
+    // on this port with an endless line used to be able to fill memory at link speed.
+    static constexpr int MaxReplyBytes = 1024 * 1024;
 
 private:
     void sendCommand(const QString& hostAddress, const QString& command);

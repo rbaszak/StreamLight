@@ -1,9 +1,16 @@
+#include <QNetworkInterface>
+#include <QSysInfo>
 #include "session.h"
 #include "settings/playtime.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
 #include "backend/nvhttp.h"
+#include "streaming/vrrratepolicy.h"
 #include "backend/richpresencemanager.h"
+#include "backend/networkbuffers.h"
+#include "backend/pyrowavetest.h"
+#include "backend/uisound.h"
+#include "streaming/input/dualsensehaptics.h"
 
 #include <Limelight.h>
 #include "SDL_compat.h"
@@ -11,6 +18,7 @@
 
 #ifdef HAVE_FFMPEG
 #include "video/ffmpeg.h"
+#include "video/ffmpeg-renderers/pacer/vrr/receivedeadline.h"
 #endif
 
 #ifdef HAVE_SLVIDEO
@@ -70,7 +78,16 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clRumbleTriggers,
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
-    Session::clSetAdaptiveTriggers
+    Session::clSetAdaptiveTriggers,
+    // controllerHaptics: DualSense waveform haptics (7.0.0, from Nonary's tree; the
+    // protocol came in 6.4.0). Non-null advertises ML_FF_HAPTICS_PCM in the SDP, and
+    // each pad with a backend adds LI_CCAP_HAPTICS_PCM to its arrival. Runs on the
+    // control receive thread: DualSenseHaptics::receive only queues, never blocks.
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+    DualSenseHaptics::receive
+#else
+    nullptr
+#endif
 };
 
 Session* Session::s_ActiveSession;
@@ -229,6 +246,10 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
         return;
     }
 
+    // The status corner is ours from here: a clipboard notice showing in it must not be hidden
+    // on top of this warning when its 3 s run out.
+    s_ActiveSession->m_ClipboardNoticeShown = false;
+
     switch (connectionStatus)
     {
     case CONN_STATUS_POOR:
@@ -307,30 +328,37 @@ void Session::clSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlag
 
     // Based on the following SDL code:
     // https://github.com/libsdl-org/SDL/blob/120c76c84bbce4c1bfed4e9eb74e10678bd83120/test/testgamecontroller.c#L286-L307
+    // Only the trigger validity bits (dualsensetriggers.h): a waveform being played must
+    // not be switched back to emulated rumble by a trigger change.
     DualSenseOutputReport *state = (DualSenseOutputReport *) SDL_malloc(sizeof(DualSenseOutputReport));
-    SDL_zero(*state);
-    state->validFlag0 = (eventFlags & DS_EFFECT_RIGHT_TRIGGER) | (eventFlags & DS_EFFECT_LEFT_TRIGGER);
-    state->rightTriggerEffectType = typeRight;
-    SDL_memcpy(state->rightTriggerEffect, right, sizeof(state->rightTriggerEffect));
-    state->leftTriggerEffectType = typeLeft;
-    SDL_memcpy(state->leftTriggerEffect, left, sizeof(state->leftTriggerEffect));
+    if (!state || !left || !right) {
+        SDL_free(state);
+        return;
+    }
+    *state = makeDualSenseTriggerReport(eventFlags, typeLeft, typeRight, left, right);
 
     setControllerLEDEvent.user.data2 = (void *) state;
-    SDL_PushEvent(&setControllerLEDEvent);
+    if (SDL_PushEvent(&setControllerLEDEvent) <= 0) {
+        SDL_free(state);
+    }
 }
 
 
 bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
                             SDL_Window* window, int videoFormat, int width, int height,
                             int frameRate, bool enableVsync, bool enableFramePacing, bool testOnly, IVideoDecoder*& chosenDecoder,
-                            int framePacingMode, bool fractionalVsync)
+                            int framePacingMode, bool fractionalVsync,
+                            bool enableVrr, int vrrDisplayRefreshHz,
+                            [[maybe_unused]] bool* effectiveVrr, bool smoothVrrFrameTiming,
+                            int vrrLatencyMode)
 {
-    DECODER_PARAMETERS params;
+    DECODER_PARAMETERS params = {};
 
     // We should never have vsync enabled for test-mode.
     // It introduces unnecessary delay for renderers that may
     // block while waiting for a backbuffer swap.
     SDL_assert(!enableVsync || !testOnly);
+    SDL_assert(!enableVrr || !testOnly);
 
     params.width = width;
     params.height = height;
@@ -356,16 +384,39 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
     // the renderer's gate would reject it anyway.
     params.fractionalVsync = !testOnly && fractionalVsync;
 
+    params.enableVrr = enableVrr;
+    params.vrrLatencyMode = vrrLatencyMode;
+    params.smoothVrrFrameTiming = smoothVrrFrameTiming;
+    params.vrrDisplayRefreshHz = vrrDisplayRefreshHz;
     params.testOnly = testOnly;
     params.vds = vds;
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "V-sync %s",
                 enableVsync ? "enabled" : "disabled");
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "VRR %s",
+                enableVrr ? "enabled" : "disabled");
 
 #ifdef HAVE_SLVIDEO
+    // SLVideo owns its own presentation path and has no VRR backend. Try it
+    // as the normal fixed-presentation fallback without passing a misleading
+    // active-VRR request; if it cannot initialize, FFmpeg still receives the
+    // original parameters and may provide a real VRR-capable renderer.
+    DECODER_PARAMETERS slVideoParams = params;
+    slVideoParams.enableVrr = false;
+    slVideoParams.vrrDisplayRefreshHz = 0;
     chosenDecoder = new SLVideoDecoder(testOnly);
-    if (chosenDecoder->initialize(&params)) {
+    if (chosenDecoder->initialize(&slVideoParams)) {
+        if (enableVrr) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "VRR pacing unavailable: unsupported renderer (SLVideo); using fixed presentation");
+            if (effectiveVrr != nullptr) {
+                // Keep the session snapshot aligned with the decoder that was
+                // actually selected without changing the stored preference.
+                *effectiveVrr = false;
+            }
+        }
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "SLVideo video decoder chosen");
         return true;
@@ -642,6 +693,44 @@ bool Session::populateDecoderProperties(SDL_Window* window)
     return true;
 }
 
+QString Session::hostName() const
+{
+    return m_Computer ? m_Computer->name : QString();
+}
+
+int Session::slowLaunchAfterMs() const
+{
+    const QString uuid = m_Computer ? m_Computer->uuid : QString();
+    return static_cast<int>(PlaytimeManager::get()->slowLaunchAfterMs(uuid, m_App.name));
+}
+
+QStringList Session::streamBadges() const
+{
+    // The Home card's wording (HostStage._resLabel/_codecLabel), so a host reads the same on
+    // the card you launched from and on the curtain that follows it.
+    QStringList b;
+    const int w = m_Preferences->width, h = m_Preferences->height;
+    if (w == 3840 && h == 2160)      b << QStringLiteral("4K");
+    else if (w == 2560 && h == 1440) b << QStringLiteral("1440p");
+    else if (w == 1920 && h == 1080) b << QStringLiteral("1080p");
+    else if (w == 1280 && h == 720)  b << QStringLiteral("720p");
+    else                             b << QStringLiteral("%1×%2").arg(w).arg(h);
+
+    b << QStringLiteral("%1 FPS").arg(m_Preferences->fps);
+    if (m_Preferences->enableHdr) b << QStringLiteral("HDR");
+
+    switch (m_Preferences->videoCodecConfig) {
+    case StreamingPreferences::VCC_FORCE_H264:     b << QStringLiteral("H.264"); break;
+    case StreamingPreferences::VCC_FORCE_HEVC:
+    case StreamingPreferences::VCC_FORCE_HEVC_HDR_DEPRECATED:
+                                                    b << QStringLiteral("HEVC"); break;
+    case StreamingPreferences::VCC_FORCE_AV1:      b << QStringLiteral("AV1"); break;
+    case StreamingPreferences::VCC_FORCE_PYROWAVE: b << QStringLiteral("PyroWave"); break;
+    default: break;   // "Auto codec" says nothing about this stream: left out
+    }
+    return b;
+}
+
 Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *preferences)
     : m_Preferences(preferences ? preferences : StreamingPreferences::get()),
       m_IsFullScreen(m_Preferences->windowMode != StreamingPreferences::WM_WINDOWED || !WMUtils::isRunningDesktopEnvironment()),
@@ -667,12 +756,37 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
     {
         QReadLocker lock(&computer->lock);
         m_StreamTweakEnabled = computer->streamTweakEnabled;
+        // 6.3.0: rejoining what is already running, not launching it — see m_RejoinsRunningApp.
+        m_RejoinsRunningApp = computer->currentGameId != 0 && computer->currentGameId == app.id;
+        // 8.4.0: GAMES or APPS as the host page shows it — the user's move first, except for the
+        // host controls, which never leave APPS (AppModel::isApp()).
+        m_IsAppEntry = isAppsCategory(app);
+        if (!isHostControlEntry(app)) {
+            const auto moved = PlaytimeManager::get()->categoryOverridesOn(computer->uuid);
+            auto it = moved.constFind(normaliseGameName(app.name));
+            if (it != moved.constEnd()) m_IsAppEntry = *it;
+        }
+        // 8.3.0: the name on the overlay card's chip, taken once here under the computer's lock.
+        // The card is built on the decoder thread every second, and reading the name there
+        // would race the polling thread that can rewrite it.
+        m_OverlayManager.setHostName(computer->name);
     }
 
-    // Start polling StreamTweak for host metrics immediately.
-    // The poller is owned by this Session (parent = this) so it is automatically
-    // destroyed when the Session is destroyed. Polling fails gracefully if
-    // StreamTweak is not reachable — all metrics stay at -1.
+    // The StreamTweak host-metrics poller. Owned by this Session (parent = this). Polling fails
+    // gracefully if StreamTweak is not reachable — all metrics stay at -1.
+    //
+    // ⚠️ Created here, started once the connection is up (next to the telemetry sampler) and
+    // stopped when exec() is done (6.3.1). It used to start here and never stop, and this
+    // object outlives its stream by as long as the QML engine takes to collect it — see
+    // ~Session. So it polled STATS once a second, a new connection and an RSA signature each
+    // time, for sessions that never started (the one a quit-and-launch builds in advance),
+    // through the launch and long after the stream had ended, alongside the next session's own
+    // poller. Worse, the host's Stop stream is a one-shot handed to whoever asks STATS first,
+    // and it arrives here as SDL_QUIT: outside the stream loop the one reading SDL's queue is
+    // the GUI's gamepad navigation, which answers SDL_QUIT by quitting the whole app. That is
+    // also why the start waits for the connection: GUI navigation steps aside only then
+    // (StreamSegue.connectionStarted), and a Stop pressed during the launch stays on the host
+    // until the first poll of the stream, which ends the stream rather than StreamLight.
     //
     // Not created at all when the integration is off for this host: it would otherwise poll
     // a port nobody is listening on once a second for the whole session. The overlay's host
@@ -680,7 +794,6 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
     // know the poller is absent.
     if (m_StreamTweakEnabled) {
         m_HostMetricsPoller = new HostMetricsPoller(computer->activeAddress.address(), this);
-        m_HostMetricsPoller->start();
 
         // If StreamTweak sends a stop signal via the STATS response, terminate the session
         // gracefully. We must NOT call interrupt() here because it forcibly aborts ENet via
@@ -693,7 +806,7 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
                 this,                &Session::requestGracefulStop);
     }
 
-    // Session telemetry sampler: sends per-second client stats to StreamTweak every 10s.
+    // Session telemetry sampler: sends one sample of client stats to StreamTweak every second.
     // start() is called later in exec() once the stream is running (after LiStartConnection).
     m_TelemetrySampler = new SessionTelemetrySampler(this);
 
@@ -762,6 +875,124 @@ Session::~Session()
     SDL_DestroyMutex(m_DecoderLock);
 }
 
+void Session::snapshotPresentationSettings(SDL_Window* window)
+{
+    const bool requestedVrr = m_Preferences->enableVrr;
+    m_VrrRequested = requestedVrr;
+    m_VrrInactiveReason = nullptr;
+    m_PresentationSettings.decoderSelection = m_Preferences->videoDecoderSelection;
+    m_PresentationSettings.effectiveWindowMode = m_Preferences->windowMode;
+
+    int strictRefreshRate = 0;
+    const bool hasStrictRefreshRate = StreamUtils::tryGetDisplayRefreshRate(window, strictRefreshRate);
+    m_PresentationSettings.refreshRate = hasStrictRefreshRate ? strictRefreshRate : 0;
+
+    // Retain the legacy V-sync behavior when display information is incomplete,
+    // but do not use its 60 Hz fallback to qualify VRR.
+    const int vsyncRefreshRate = hasStrictRefreshRate ? strictRefreshRate : 60;
+    if (!hasStrictRefreshRate) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Refresh rate unavailable; assuming 60 Hz for legacy pacing");
+    }
+    m_PresentationSettings.effectiveVsync = m_Preferences->enableVsync;
+    if (m_PresentationSettings.effectiveVsync && vsyncRefreshRate + 5 < m_StreamConfig.fps) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Disabling V-sync because refresh rate limit exceeded");
+        m_PresentationSettings.effectiveVsync = false;
+    }
+
+    m_PresentationSettings.enableFramePacing = m_PresentationSettings.effectiveVsync &&
+                                               m_Preferences->framePacingMode != StreamingPreferences::FP_OFF;
+    m_PresentationSettings.enableVrr = false;
+    m_PresentationSettings.vrrLatencyMode = m_Preferences->vrrLatencyMode;
+    m_PresentationSettings.smoothVrrFrameTiming = m_Preferences->smoothVrrFrameTiming;
+
+    if (requestedVrr) {
+        const bool hasAdaptiveHeadroom = hasStrictRefreshRate &&
+            VrrRatePolicy::hasAdaptiveHeadroom(m_StreamConfig.fps,
+                                               strictRefreshRate);
+        if (!hasStrictRefreshRate) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "VRR disabled: invalid display refresh");
+            m_VrrInactiveReason = "display refresh unknown";
+        }
+        if (!m_PresentationSettings.effectiveVsync) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "VRR disabled: ineffective V-sync");
+            // ⚠️ V-Sync the user left ON was switched off just above because the frame rate
+            // is past refresh + 5. Saying "V-Sync off" then blamed a setting that is on, while
+            // Settings rightly names the frame rate (§73.16).
+            m_VrrInactiveReason = m_Preferences->enableVsync ? "frame rate above display refresh"
+                                                             : "V-Sync off";
+        }
+        if (hasStrictRefreshRate && m_PresentationSettings.effectiveVsync &&
+                !hasAdaptiveHeadroom) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "VRR disabled: %d FPS exceeds the display maximum of %d Hz",
+                        m_StreamConfig.fps, strictRefreshRate);
+            m_VrrInactiveReason = "frame rate above display refresh";
+        }
+        if (hasStrictRefreshRate && m_PresentationSettings.effectiveVsync &&
+                hasAdaptiveHeadroom) {
+            m_PresentationSettings.enableVrr = true;
+            m_PresentationSettings.effectiveWindowMode = StreamingPreferences::WM_FULLSCREEN_DESKTOP;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "VRR requested at %d Hz; forcing borderless desktop fullscreen for this session",
+                        strictRefreshRate);
+        }
+    }
+
+    // A rejected VRR request still uses the seamless fixed-V-sync fallback.
+    // Keep that fallback paced even when the separate frame-pacing preference
+    // is off, matching renderer-level VRR rejection later in initialization.
+    if (requestedVrr &&
+            !m_PresentationSettings.enableVrr &&
+            m_PresentationSettings.effectiveVsync) {
+        m_PresentationSettings.enableFramePacing = true;
+    }
+
+    // 5.6.0 Fractional V-Sync (§64), resolved HERE and nowhere else, with the cascade it
+    // has always had: V-Sync (which the refresh-rate check above can force off whatever
+    // the profile says), frame pacing, and the setting itself — all read from
+    // m_Preferences, the CLONE that carries host-profile overrides. Reading the global
+    // singleton instead is the defect §64 shipped once and caught by accident.
+    m_PresentationSettings.fractionalVsync = m_PresentationSettings.effectiveVsync &&
+                                             m_PresentationSettings.enableFramePacing &&
+                                             m_Preferences->fractionalVsync;
+
+    // ⚠️ VRR and Fractional V-Sync are mutually exclusive, and VRR wins. On the VRR path
+    // the present uses sync interval 0 (or the tearing flag), so a fractional interval
+    // cannot apply at all: leaving the setting "on" would make it lie rather than do
+    // anything. Said out loud in the log, because a dependent setting ignored in silence
+    // is precisely what appsettings.h warns about for this family of options.
+    //
+    // ⚠️ The consequence worth knowing: a session that qualifies for VRR but has it
+    // refused by the renderer later runs on fixed V-sync WITHOUT the fractional cadence.
+    // Switching VRR off restores it. Re-deciding after the renderer has answered would
+    // mean two places owning this setting, which is the arrangement §64 exists to prevent.
+    if (m_PresentationSettings.enableVrr && m_PresentationSettings.fractionalVsync) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Fractional V-Sync switched off for this session: VRR is active and "
+                    "presents with sync interval 0");
+        m_PresentationSettings.fractionalVsync = false;
+    }
+
+    // This is session-local state.  The stored window preference remains
+    // untouched, so disabling VRR for a later stream returns to that choice.
+    m_IsFullScreen = m_PresentationSettings.effectiveWindowMode != StreamingPreferences::WM_WINDOWED ||
+                     !WMUtils::isRunningDesktopEnvironment();
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Presentation snapshot: V-sync %s, VRR requested %s, VRR enabled %s, "
+                "fractional V-sync %s, refresh %d Hz, window mode %d",
+                m_PresentationSettings.effectiveVsync ? "enabled" : "disabled",
+                requestedVrr ? "yes" : "no",
+                m_PresentationSettings.enableVrr ? "yes" : "no",
+                m_PresentationSettings.fractionalVsync ? "on" : "off",
+                m_PresentationSettings.refreshRate,
+                static_cast<int>(m_PresentationSettings.effectiveWindowMode));
+}
+
 bool Session::initialize(QQuickWindow* qtWindow)
 {
     m_QtWindow = qtWindow;
@@ -822,6 +1053,12 @@ bool Session::initialize(QQuickWindow* qtWindow)
         return false;
     }
 
+    // Stop text input. SDL enables it by default
+    // when we initialize the video subsystem, but this
+    // causes an IME popup when certain keys are held down
+    // on macOS.
+    SDL_StopTextInput();
+
     LiInitializeStreamConfiguration(&m_StreamConfig);
     m_StreamConfig.width = m_Preferences->width;
     m_StreamConfig.height = m_Preferences->height;
@@ -830,22 +1067,20 @@ bool Session::initialize(QQuickWindow* qtWindow)
     getWindowDimensions(x, y, width, height);
 
     // Create a hidden window to use for decoder initialization tests
-    SDL_Window* testWindow = SDL_CreateWindow("", x, y, width, height,
-                                              SDL_WINDOW_HIDDEN | StreamUtils::getPlatformWindowFlags());
+    SDL_Window* testWindow = StreamUtils::createTestWindow();
     if (!testWindow) {
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                    "Failed to create test window with platform flags: %s",
-                    SDL_GetError());
-
-        testWindow = SDL_CreateWindow("", x, y, width, height, SDL_WINDOW_HIDDEN);
-        if (!testWindow) {
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                         "Failed to create window for hardware decode test: %s",
-                         SDL_GetError());
-            SDL_QuitSubSystem(SDL_INIT_VIDEO);
-            return false;
-        }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "Failed to create window for hardware decode test: %s",
+                     SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return false;
     }
+
+    // createTestWindow() normally starts on display zero.  Move it to the
+    // display selected for the real streaming window before snapshotting the
+    // refresh rate, otherwise a multi-monitor session could qualify VRR using
+    // the wrong panel's refresh.
+    SDL_SetWindowPosition(testWindow, x, y);
 
     qInfo() << "Server GPU:" << m_Computer->gpuModel;
     qInfo() << "Server GFE version:" << m_Computer->gfeVersion;
@@ -854,6 +1089,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     m_VideoCallbacks.setup = drSetup;
 
     m_StreamConfig.fps = m_Preferences->fps;
+    snapshotPresentationSettings(testWindow);
     m_StreamConfig.bitrate = m_Preferences->bitrateKbps;
 
 #ifndef STEAM_LINK
@@ -971,24 +1207,6 @@ bool Session::initialize(QQuickWindow* qtWindow)
             }
         }
 
-#if 0
-        // TODO: Determine if AV1 is better depending on the decoder
-        if (getDecoderAvailability(testWindow,
-                                   m_Preferences->videoDecoderSelection,
-                                   m_Preferences->enableYUV444 ?
-                                        (m_Preferences->enableHdr ? VIDEO_FORMAT_AV1_HIGH10_444 : VIDEO_FORMAT_AV1_HIGH8_444) :
-                                        (m_Preferences->enableHdr ? VIDEO_FORMAT_AV1_MAIN10 : VIDEO_FORMAT_AV1_MAIN8),
-                                   m_StreamConfig.width,
-                                   m_StreamConfig.height,
-                                   m_StreamConfig.fps) != DecoderAvailability::Hardware) {
-            // Deprioritize AV1 unless we can't hardware decode HEVC and have HDR enabled.
-            // We want to keep AV1 at the top of the list for HDR with software decoding
-            // because dav1d is higher performance than FFmpeg's HEVC software decoder.
-            if (hevcDA == DecoderAvailability::Hardware || !m_Preferences->enableHdr) {
-                m_SupportedVideoFormats.deprioritizeByMask(VIDEO_FORMAT_MASK_AV1);
-            }
-        }
-#else
         // Deprioritize AV1 unless we can't hardware decode HEVC, and have HDR enabled
         // or we're on Windows or a non-x86 Linux/BSD.
         //
@@ -1016,7 +1234,15 @@ bool Session::initialize(QQuickWindow* qtWindow)
             ) {
             m_SupportedVideoFormats.deprioritizeByMask(VIDEO_FORMAT_MASK_AV1);
         }
-#endif
+        else if (!m_Preferences->enableHdr &&
+                   getDecoderAvailability(testWindow,
+                                          m_Preferences->videoDecoderSelection,
+                                          m_Preferences->enableYUV444 ? VIDEO_FORMAT_AV1_HIGH8_444 : VIDEO_FORMAT_AV1_MAIN8,
+                                          m_StreamConfig.width,
+                                          m_StreamConfig.height,
+                                          m_StreamConfig.fps) != DecoderAvailability::Hardware) {
+            m_SupportedVideoFormats.deprioritizeByMask(VIDEO_FORMAT_MASK_AV1);
+        }
 
 #ifdef Q_OS_DARWIN
         {
@@ -1048,6 +1274,16 @@ bool Session::initialize(QQuickWindow* qtWindow)
         // straight to H.264 if the user asked for AV1 and the host doesn't support it.
         m_SupportedVideoFormats.removeByMask(~(VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_H265));
         break;
+    case StreamingPreferences::VCC_FORCE_PYROWAVE:
+        // PyroWave is only ever used on request, since it needs a wired link with
+        // hundreds of Mbps to spare. H.264 remains the fallback for other hosts.
+        // The 4:4:4 and 10-bit profiles are masked below like the other codecs'.
+        m_SupportedVideoFormats.removeByMask(~VIDEO_FORMAT_MASK_H264);
+        m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE);
+        m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE_444);
+        m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE_HDR10);
+        m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE_HDR10_444);
+        break;
     }
 
     // NB: Since deprioritization puts codecs in reverse order (at the bottom of the list),
@@ -1078,44 +1314,52 @@ bool Session::initialize(QQuickWindow* qtWindow)
         m_SupportedVideoFormats.deprioritizeByMask(~VIDEO_FORMAT_MASK_10BIT);
     }
 
-    switch (m_Preferences->windowMode)
-    {
-    default:
-        // Normally we'd default to fullscreen desktop when starting in windowed
-        // mode, but in the case of a slow GPU, we want to use real fullscreen
-        // to allow the display to assist with the video scaling work.
-        if (WMUtils::isGpuSlow()) {
-            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
-            break;
-        }
-        // Fall-through
-    case StreamingPreferences::WM_FULLSCREEN_DESKTOP:
-        // Only use full-screen desktop mode if we're running a desktop environment
-        if (WMUtils::isRunningDesktopEnvironment()) {
-            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
-            break;
-        }
-        // Fall-through
-    case StreamingPreferences::WM_FULLSCREEN:
+    if (m_PresentationSettings.enableVrr) {
+        // The session snapshot has already established that this is an active
+        // VRR request.  Do not overwrite the saved mode, but always create the
+        // streaming window in the compatible borderless mode.
+        m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
+    }
+    else {
+        switch (m_PresentationSettings.effectiveWindowMode)
+        {
+        default:
+            // Normally we'd default to fullscreen desktop when starting in windowed
+            // mode, but in the case of a slow GPU, we want to use real fullscreen
+            // to allow the display to assist with the video scaling work.
+            if (WMUtils::isGpuSlow()) {
+                m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
+                break;
+            }
+            // Fall-through
+        case StreamingPreferences::WM_FULLSCREEN_DESKTOP:
+            // Only use full-screen desktop mode if we're running a desktop environment
+            if (WMUtils::isRunningDesktopEnvironment()) {
+                m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
+                break;
+            }
+            // Fall-through
+        case StreamingPreferences::WM_FULLSCREEN:
 #ifdef Q_OS_DARWIN
-        if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {
-            // Don't use "real" fullscreen on macOS by default. See comments above.
-            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
-        }
-        else {
-            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
-        }
+            if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {
+                // Don't use "real" fullscreen on macOS by default. See comments above.
+                m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
+            }
+            else {
+                m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
+            }
 #else
-        m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
+            m_FullScreenFlag = SDL_WINDOW_FULLSCREEN;
 #endif
-        break;
+            break;
+        }
     }
 
 #if !SDL_VERSION_ATLEAST(2, 0, 11)
     // HACK: Using a full-screen window breaks mouse capture on the Pi's LXDE
     // GUI environment. Force the session to use windowed mode (which won't
     // really matter anyway because the MMAL renderer always draws full-screen).
-    if (qgetenv("DESKTOP_SESSION") == "LXDE-pi") {
+    if (!m_PresentationSettings.enableVrr && qgetenv("DESKTOP_SESSION") == "LXDE-pi") {
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Forcing windowed mode on LXDE-Pi");
         m_FullScreenFlag = 0;
@@ -1177,7 +1421,7 @@ void Session::refreshHostCapabilities()
         // Mirror PcMonitorThread::tryPollComputer: pass 0 for httpsPort so
         // NvHTTP rediscovers it from the HTTP response. Using a cached value
         // here would risk failing if the port has changed.
-        NvHTTP http(address, 0, m_Computer->serverCert, &nam);
+        NvHTTP http(address, 0, m_Computer->serverCert, !m_Computer->isNvidiaServerSoftware, &nam);
 
         QString serverInfo;
         try {
@@ -1221,6 +1465,49 @@ bool Session::validateLaunch(SDL_Window* testWindow)
 
     if (m_Preferences->videoDecoderSelection == StreamingPreferences::VDS_FORCE_SOFTWARE) {
         emitLaunchWarning(tr("Your settings selection to force software decoding may cause poor streaming performance."));
+    }
+
+    if (m_SupportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) {
+        if (!(m_Computer->serverCodecModeSupport & SCM_PYROWAVE)) {
+            emitLaunchWarning(tr("Your host PC doesn't support PyroWave. Using H.264 instead."));
+            m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_PYROWAVE);
+        }
+        else if (getDecoderAvailability(testWindow,
+                                        StreamingPreferences::VDS_FORCE_HARDWARE,
+                                        m_SupportedVideoFormats.front(),
+                                        m_StreamConfig.width,
+                                        m_StreamConfig.height,
+                                        m_StreamConfig.fps) == DecoderAvailability::None) {
+            emitLaunchWarning(tr("This PC's GPU driver can't decode PyroWave. Using H.264 instead."));
+            m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_PYROWAVE);
+        }
+        else {
+            // One warning, about the narrower end (6.4.0). Nonary's two checks each spoke for
+            // themselves, so a host and a client both on 2.5 Gbps showed the same sentence
+            // twice; the stream is held back by the slower link, so that is the one to name.
+            const int hostLinkMbps = int(m_Computer->pyrowaveHostLinkMbps);
+            const int clientLinkMbps = NetworkBuffers::routedWiredLinkMbps(
+                QHostAddress(m_Computer->activeAddress.address()));
+            const bool hostShort = hostLinkMbps > 0 && m_StreamConfig.bitrate > hostLinkMbps * 800;
+            const bool clientShort = clientLinkMbps > 0 && m_StreamConfig.bitrate > clientLinkMbps * 800;
+            if (hostShort && clientShort && hostLinkMbps == clientLinkMbps) {
+                emitLaunchWarning(tr("PyroWave is set to %1 Mbps, but the %2 Mbps wired links of the host and this PC leave room for only about %3 Mbps of video. Lower the bitrate.")
+                                  .arg(m_StreamConfig.bitrate / 1000).arg(hostLinkMbps).arg(hostLinkMbps * 8 / 10));
+            }
+            else if (hostShort && (!clientShort || hostLinkMbps < clientLinkMbps)) {
+                emitLaunchWarning(tr("PyroWave is set to %1 Mbps, but the host's %2 Mbps wired link leaves room for only about %3 Mbps of video. Lower the bitrate.")
+                                  .arg(m_StreamConfig.bitrate / 1000).arg(hostLinkMbps).arg(hostLinkMbps * 8 / 10));
+            }
+            else if (clientShort) {
+                emitLaunchWarning(tr("PyroWave is set to %1 Mbps, but this PC's %2 Mbps wired link leaves room for only about %3 Mbps of video. Lower the bitrate.")
+                                  .arg(m_StreamConfig.bitrate / 1000).arg(clientLinkMbps).arg(clientLinkMbps * 8 / 10));
+            }
+            // Nonary's launchWarning() points to a fix button in his Settings that StreamLight
+            // does not have (6.4.0), so the same check gets a message that says where to look.
+            if (NetworkBuffers::receiveBufferTooSmall()) {
+                emitLaunchWarning(tr("This PC's network adapter has a small receive buffer, so PyroWave frames may lose detail. Raise its receive buffers in the adapter's advanced properties in Device Manager."));
+            }
+        }
     }
 
     if (m_SupportedVideoFormats & VIDEO_FORMAT_MASK_AV1) {
@@ -1509,10 +1796,14 @@ private:
 
     void run() override
     {
-        // Only quit the running app if our session terminated gracefully
+        // Only quit the running app if our session terminated gracefully. Quit session and
+        // Pause session say what they want themselves; anything else follows the preference.
+        const bool quitHostApp = m_Session->m_HostAppOnEnd >= 0
+                ? m_Session->m_HostAppOnEnd == 1
+                : m_Session->m_Preferences->quitAppAfter;
         bool shouldQuit =
                 !m_Session->m_UnexpectedTermination &&
-                m_Session->m_Preferences->quitAppAfter;
+                quitHostApp;
 
         // ⚠️ There are two senders of /cancel: this one, and the UI's PendingQuitTask
         // behind the "Are you sure you want to quit X?" dialog. They are indistinguishable
@@ -1521,6 +1812,10 @@ private:
         // the app running every time (quitAppAfter was off), and every /cancel came from
         // the dialog. If the question ever comes back, log which side fired rather than
         // reasoning about it.
+
+        // 7.0.2: read by the launch screen in sessionFinished(), to ask StreamTweak afterwards
+        // whether the game really went (Session::endedWithQuit()).
+        m_Session->m_EndedWithQuit = shouldQuit;
 
         // Notify the UI
         if (shouldQuit) {
@@ -1545,7 +1840,16 @@ private:
             // Logging is already done inside NvHTTP
             try {
                 http.quitApp();
-            } catch (const GfeHttpResponseException&) {
+            } catch (const GfeHttpResponseException& e) {
+                // 7.0.2: 599 is quitApp() reading the host back after /cancel and finding the
+                // game still there — the host accepted the quit and could not carry it out.
+                // Seen on 16/10/2026 with an Xbox app game (Gears of War: E-Day): Vibeshine
+                // starts those through explorer.exe, cannot terminate the game's own process,
+                // and the host page then rightly shows it as still running. Until now that was
+                // swallowed here and the user was left to guess; the launch screen reads it in
+                // sessionFinished() and says so.
+                if (e.getStatusCode() == 599)
+                    m_Session->m_HostAppStillRunning = true;
             } catch (const QtNetworkReplyException&) {
             }
 
@@ -1691,7 +1995,8 @@ void Session::updateOptimalWindowDisplayMode()
     if (!matchVideo) {
         // Start with the native desktop resolution and try to find
         // the highest refresh rate that our stream FPS evenly divides.
-        for (int i = 0; i < SDL_GetNumDisplayModes(displayIndex); i++) {
+        int numDisplayModes = SDL_GetNumDisplayModes(displayIndex);
+        for (int i = 0; i < numDisplayModes; i++) {
             if (SDL_GetDisplayMode(displayIndex, i, &mode) == 0) {
                 if (mode.w == desktopMode.w && mode.h == desktopMode.h &&
                     mode.refresh_rate % m_StreamConfig.fps == 0) {
@@ -1714,7 +2019,8 @@ void Session::updateOptimalWindowDisplayMode()
     if (bestMode.refresh_rate == 0) {
         float bestModeAspectRatio = 0;
         float videoAspectRatio = (float)m_ActiveVideoWidth / (float)m_ActiveVideoHeight;
-        for (int i = 0; i < SDL_GetNumDisplayModes(displayIndex); i++) {
+        int numDisplayModes = SDL_GetNumDisplayModes(displayIndex);
+        for (int i = 0; i < numDisplayModes; i++) {
             if (SDL_GetDisplayMode(displayIndex, i, &mode) == 0) {
                 float modeAspectRatio = (float)mode.w / (float)mode.h;
                 if (mode.w >= m_ActiveVideoWidth && mode.h >= m_ActiveVideoHeight &&
@@ -1777,8 +2083,14 @@ void Session::toggleFullscreen()
     // to deadlock when transitioning out of fullscreen. Destroy the decoder before
     // exiting fullscreen as a workaround. See issue #973.
     SDL_LockMutex(m_DecoderLock);
-    delete m_VideoDecoder;
-    m_VideoDecoder = nullptr;
+    // Detached before the delete (6.0.0, §73.19): the destructor tears down D3D11 and
+    // can pump window messages, and a Qt timer running inside that pump must not find
+    // a decoder half-destroyed behind this pointer.
+    {
+        IVideoDecoder* oldDecoder = m_VideoDecoder;
+        m_VideoDecoder = nullptr;
+        delete oldDecoder;
+    }
     SDL_UnlockMutex(m_DecoderLock);
 #endif
 
@@ -1911,6 +2223,7 @@ void Session::notifyMouseEmulationMode(bool enabled)
     SDL_assert(m_MouseEmulationRefCount >= 0);
 
     // We re-use the status update overlay for mouse mode notification
+    m_ClipboardNoticeShown = false;
     if (m_MouseEmulationRefCount > 0) {
         m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, "Gamepad mouse mode active\nLong press Start to deactivate");
         m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
@@ -1918,6 +2231,22 @@ void Session::notifyMouseEmulationMode(bool enabled)
     else {
         m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
     }
+}
+
+void Session::showClipboardNotice(const QString& text)
+{
+    // The corner is shared: never over gamepad mouse mode or a connection warning.
+    if (m_MouseEmulationRefCount > 0 || m_OverlayManager.isOverlayEnabled(Overlay::OverlayStatusUpdate))
+        return;
+
+    m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, text.toUtf8().constData());
+    m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
+    m_ClipboardNoticeShown = true;
+    QTimer::singleShot(3000, this, [this]() {
+        // Only if nothing has taken the corner since: a warning that arrived meanwhile stays.
+        if (m_ClipboardNoticeShown.exchange(false))
+            m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+    });
 }
 
 class AsyncConnectionStartThread : public QThread
@@ -1941,10 +2270,16 @@ public:
 // Called in a non-main thread
 bool Session::startConnectionAsync()
 {
+    // A Vibeshine / Vibepollo 2.0 host control runs beside the game rather than replacing it,
+    // and it is always reached through /launch: the server routes Resume, Remote Monitor and
+    // Terminate itself, and a /resume for one of them would be asking to rejoin the game.
+    const bool hostControl = hostControlKind(m_App.id, m_App.uuid, m_App.name) != HostControl::None;
+
     // The UI should have ensured the old game was already quit
     // if we decide to stream a different game.
     Q_ASSERT(m_Computer->currentGameId == 0 ||
-             m_Computer->currentGameId == m_App.id);
+             m_Computer->currentGameId == m_App.id ||
+             hostControl);
 
     bool enableGameOptimizations;
     if (m_Computer->isNvidiaServerSoftware) {
@@ -1971,18 +2306,37 @@ bool Session::startConnectionAsync()
 
     QString rtspSessionUrl;
 
+    // The curtain's Connect segment ends here and Launch begins (7.0.0). Queued: this runs on
+    // AsyncConnectionStartThread, and the curtain is a main-thread object QML is bound to.
+    const bool resuming = m_Computer->currentGameId != 0 && !hostControl;
+    QMetaObject::invokeMethod(&m_Curtain, [this, resuming]() {
+        m_Curtain.onLaunchRequested(resuming);
+    }, Qt::QueuedConnection);
+
     try {
         NvHTTP http(m_Computer);
-        http.startApp(m_Computer->currentGameId != 0 ? "resume" : "launch",
+        http.startApp(resuming ? "resume" : "launch",
                       m_Computer->isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
                       enableGameOptimizations,
                       m_Preferences->playAudioOnHost,
                       m_InputHandler->getAttachedGamepadMask(),
                       !m_Preferences->multiController,
+                      m_PresentationSettings.enableVrr,
                       rtspSessionUrl,
                       m_HostVirtualDisplay);
     } catch (const GfeHttpResponseException& e) {
+        // ⚠️ 410 is not an error. Apollo's convention, kept by Vibeshine and Vibepollo 2.0: a
+        // host control that finishes without a stream (Terminate, Disconnect Monitor/Input)
+        // answers 410 with a success message, and an action the server wants confirmed
+        // (Terminate from a secondary client, replacing a running app) answers 410 asking to
+        // launch the same entry again within 60 s. Only that wording tells the two apart —
+        // the status code is the same — so it is matched on the one phrase both prompts share.
+        if (e.getStatusCode() == 410) {
+            const QString message = QString::fromUtf8(e.getStatusMessage());
+            emit launchNotice(message, message.contains(QLatin1String("again within"), Qt::CaseInsensitive));
+            return false;
+        }
         emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
         return false;
     } catch (const QtNetworkReplyException& e) {
@@ -2048,6 +2402,20 @@ bool Session::startConnectionAsync()
         }
     }
 
+    // PyroWave pacing hints (7.0.0, with Nonary's protocol 9ab99497 + 9348def9). The SDP carries
+    // them only on a PyroWave stream. The link is this device's wired link on the route to the
+    // host; the pace is the PyroWave Test's for this host, and only while that link is the one
+    // it was measured on and the host is on the LAN — over Tailscale or a VPN there is no
+    // measured path. Zero means "unknown": the host keeps its own default.
+    {
+        const int clientLinkMbps = NetworkBuffers::routedWiredLinkMbps(QHostAddress(m_Computer->activeAddress.address()));
+        const bool lan = m_Computer->getActiveAddressReachability() == NvComputer::RI_LAN;
+        m_StreamConfig.pyrowaveLinkMbps = (std::max)(0, clientLinkMbps);
+        m_StreamConfig.pyrowavePaceMbps = lan ? PyroWaveTest::paceMbpsFor(m_Computer->uuid, clientLinkMbps) : 0;
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PyroWave pacing hints: link %d Mbps, tested pace %d Mbps",
+                    m_StreamConfig.pyrowaveLinkMbps, m_StreamConfig.pyrowavePaceMbps);
+    }
+
     // If the user has chosen YUV444 without adjusting the bitrate but the host doesn't
     // support YUV444 streaming, use the default non-444 bitrate for the stream instead.
     // This should provide equivalent image quality for YUV420 as the stream would have
@@ -2066,6 +2434,29 @@ bool Session::startConnectionAsync()
                                                                          false);
     }
 
+    // Likewise, a PyroWave default bitrate is far too high for the H.264
+    // fallback used when the host or this PC can't do PyroWave.
+    if (m_Preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_PYROWAVE &&
+        !(m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) &&
+        m_StreamConfig.bitrate == StreamingPreferences::getDefaultPyroWaveBitrate(m_StreamConfig.width,
+                                                                                  m_StreamConfig.height,
+                                                                                  m_StreamConfig.fps,
+                                                                                  m_Preferences->enableYUV444,
+                                                                                  m_Preferences->enableHdr)) {
+        m_StreamConfig.bitrate = StreamingPreferences::getDefaultBitrate(m_StreamConfig.width,
+                                                                         m_StreamConfig.height,
+                                                                         m_StreamConfig.fps,
+                                                                         false);
+    }
+
+    // PyroWave partial frames: let the receive thread release a frame that
+    // lost optional detail by its VRR slot instead of after a fixed silence.
+    // Nothing is published unless the VRR pacer runs timestamp playout.
+    VrrReceiveDeadline::clear();
+    LiSetVideoReassemblyDeadlineCallback([](uint32_t rtpTimestamp) {
+        return VrrReceiveDeadline::deadlineUs(rtpTimestamp, LiGetMicroseconds());
+    });
+
     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                 &m_VideoCallbacks, &m_AudioCallbacks,
                                 NULL, 0, NULL, 0);
@@ -2076,6 +2467,15 @@ bool Session::startConnectionAsync()
     }
 
     emit connectionStarted();
+
+    // Without the wait for the game this is the end of the launch, and the curtain's two
+    // segments are both done; with it the host's watcher has the rest. Same thread rule as above.
+    {
+        const bool waits = waitsForGame();
+        QMetaObject::invokeMethod(&m_Curtain, [this, waits]() {
+            m_Curtain.onStreamStarted(waits);
+        }, Qt::QueuedConnection);
+    }
 
     // Start asking the host how the launch is going. This is the earliest useful moment:
     // LiStartConnection has returned, so the server has already run the app's command and
@@ -2105,11 +2505,19 @@ bool Session::startConnectionAsync()
                 m_LaunchGate = new LaunchGate(this);
                 connect(m_LaunchGate, &LaunchGate::phaseChanged, this,
                         [this](LaunchPhase p, QString fg, qint64 ms) {
+                            if (p == LaunchPhase::Ready)
+                                m_GateReadyMs = ms;
                             m_Curtain.onLaunchPhase(static_cast<int>(p), fg, ms);
                             emit launchPhaseChanged(static_cast<int>(p), fg, ms);
                         });
                 connect(m_LaunchGate, &LaunchGate::finished, this,
                         [this](LaunchPhase p) {
+                            // 7.0.2: a launch that reached the game teaches the launch screen
+                            // how long this one takes. Only Ready counts — a timeout, a game
+                            // that needs attention or a host that never answered says nothing
+                            // about how long the game normally takes.
+                            if (p == LaunchPhase::Ready && m_GateReadyMs > 0)
+                                PlaytimeManager::get()->recordLaunchTime(m_Computer->uuid, m_App.name, m_GateReadyMs);
                             m_Curtain.finish();
                             // The window has been waiting behind the curtain for this. It
                             // goes up first and the curtain comes down after it, in that
@@ -2119,6 +2527,17 @@ bool Session::startConnectionAsync()
                         });
             }
             m_LaunchGate->start(hostAddr);
+        }, Qt::QueuedConnection);
+    }
+
+    // The host-metrics poller starts here, and only now — see the note where it is created.
+    // Queued for the thread rule above, and after connectionStarted, which is queued to the
+    // same thread first: GUI navigation has stepped aside by the time the first STATS goes out.
+    // A stream already over when this runs gets no poller at all (exec() has stopped it).
+    if (m_HostMetricsPoller) {
+        QMetaObject::invokeMethod(this, [this]() {
+            if (!m_EventLoopDone)
+                m_HostMetricsPoller->start();
         }, Qt::QueuedConnection);
     }
 
@@ -2140,7 +2559,30 @@ bool Session::startConnectionAsync()
         int fps = m_StreamConfig.fps;
         int bitrateKbps = m_StreamConfig.bitrate;
         QMetaObject::invokeMethod(m_TelemetrySampler, [this, hostAddr, fps, bitrateKbps]() {
+            // The clipboard's guard, below, which this one lacked (6.3.1): a stream over before
+            // this ran has already had flushAndStop(), and a timer started now would sample
+            // whatever session is current — the next one — and file it under this host.
+            if (m_EventLoopDone)
+                return;
             m_TelemetrySampler->start(hostAddr, fps, bitrateKbps);
+        }, Qt::QueuedConnection);
+    }
+
+    // The shared clipboard (6.3.0, §79): off unless turned on in Settings → StreamTweak, and
+    // never for the PIN unlock, which is plumbing rather than a session. Created on the main
+    // thread for the same reason as the sampler above — it owns a QTimer and a window. It
+    // rides on the metrics poller, whose STATS carry the host's clipboard sequence number.
+    if (!m_UnlockMode && m_StreamTweakEnabled && m_HostMetricsPoller && m_Preferences->clipboardSync) {
+        QString hostAddr = m_Computer->activeAddress.address();
+        QMetaObject::invokeMethod(this, [this, hostAddr]() {
+            // A stream quit before this ran must not open a clipboard session after finish().
+            if (m_EventLoopDone)
+                return;
+            m_ClipboardSync = new ClipboardSync(hostAddr, this);
+            connect(m_HostMetricsPoller, &HostMetricsPoller::hostClipboardSeq,
+                    m_ClipboardSync, &ClipboardSync::onHostClipboardSeq);
+            connect(m_ClipboardSync, &ClipboardSync::notice, this, &Session::showClipboardNotice);
+            m_ClipboardSync->start();
         }, Qt::QueuedConnection);
     }
 
@@ -2192,6 +2634,18 @@ void Session::setShouldExit(bool quitHostApp)
     }
 
     m_ShouldExit = true;
+}
+
+void Session::requestEnd(bool quitHostApp)
+{
+    m_HostAppOnEnd = quitHostApp ? 1 : 0;
+
+    // The same SDL_QUIT the shortcuts always pushed: the loop's orderly stop is unchanged,
+    // only what happens to the host app afterwards is now decided here.
+    SDL_Event event;
+    event.type = SDL_QUIT;
+    event.quit.timestamp = SDL_GetTicks();
+    SDL_PushEvent(&event);
 }
 
 void Session::start()
@@ -2269,6 +2723,20 @@ void Session::beginLinkMatch()
         // path as the unlock case, because that signal is what releases the launch.
         emit linkMatchFinished(false, QString());
         return;
+    }
+
+    // 5.9.0: nothing worth renegotiating the host's adapter for. Remote Input carries input
+    // only, and Terminate / Disconnect finish with a message instead of a stream — dropping the
+    // link for either would black out whatever else is streaming from that host.
+    switch (hostControlKind(m_App.id, m_App.uuid, m_App.name)) {
+    case HostControl::RemoteInput:
+    case HostControl::Terminate:
+    case HostControl::DisconnectMonitor:
+    case HostControl::DisconnectInput:
+        emit linkMatchFinished(false, QString());
+        return;
+    default:
+        break;
     }
 
     // One matcher per session; a resume builds a new Session and therefore a new matcher.
@@ -2396,6 +2864,8 @@ void Session::exec()
 {
     // If the connection failed, clean up and abort the connection.
     if (!m_AsyncConnectionSuccess) {
+        if (m_HostMetricsPoller)
+            m_HostMetricsPoller->stop();   // see the note where it is created
         delete m_InputHandler;
         m_InputHandler = nullptr;
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -2403,29 +2873,14 @@ void Session::exec()
         return;
     }
 
-    // Launch Hue Sync minimized on the client if the feature is enabled.
-    //
-    // Never during an unlock. That session is plumbing for a PIN pad: the window stays hidden,
-    // nobody is watching anything, and it lasts as long as typing four digits — so lighting the
-    // room for it is wrong twice over. The setting, global or per-host, means "a real streaming
-    // session is starting". Guarded here rather than at the setting, which the unlock path
-    // inherits like every other preference.
-    if (m_Preferences->hueSyncIntegration && !m_UnlockMode) {
-        QString huePath = HueSyncManager::discoverExecutable();
-        if (!huePath.isEmpty()) {
-            m_HueSyncManager = new HueSyncManager();
-            if (!m_HueSyncManager->launch(huePath)) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "HueSyncManager: launch failed for %s",
-                            huePath.toUtf8().constData());
-                delete m_HueSyncManager;
-                m_HueSyncManager = nullptr;
-            }
-        } else {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "HueSyncManager: Hue Sync executable not found");
-        }
-    }
+    // 7.0.3: the interface sounds let the audio device go for the stream and take it back on
+    // every way out of this function. Not for an unlock: its PIN pad is the interface, and
+    // keeps its sounds.
+    struct UiSoundHold {
+        bool on;
+        explicit UiSoundHold(bool hold) : on(hold) { if (on) UiSound::get()->setStreaming(true); }
+        ~UiSoundHold() { if (on) UiSound::get()->setStreaming(false); }
+    } uiSoundHold(!m_UnlockMode);
 
     // Pump the Qt event loop one last time before we create our SDL window
     // This is sometimes necessary for the QML code to process any signals
@@ -2540,6 +2995,8 @@ void Session::exec()
                          "SDL_CreateWindow() failed: %s",
                          SDL_GetError());
 
+            if (m_HostMetricsPoller)
+                m_HostMetricsPoller->stop();   // see the note where it is created
             delete m_InputHandler;
             m_InputHandler = nullptr;
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -2623,24 +3080,24 @@ void Session::exec()
     bool needsFirstEnterCapture = false;
     bool needsPostDecoderCreationCapture = false;
 
-    // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
-    // event where it seems to work consistently on GNOME. For other platforms,
-    // especially where SDL may call SDL_RecreateWindow(), we must only capture
-    // after the decoder is created.
-    if (strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0) {
-        // Native Wayland: Capture on SDL_WINDOWEVENT_ENTER
-        needsFirstEnterCapture = true;
+    // Avoid capturing the mouse initially for windowed relative mode.
+    // We still capture in windowed absolute mode because it doesn't
+    // constrain the motion of the cursor. This allows the user to
+    // easily reposition or resize the window.
+    if (m_IsFullScreen || m_Preferences->absoluteMouseMode) {
+        // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
+        // event where it seems to work consistently on GNOME. For other platforms,
+        // especially where SDL may call SDL_RecreateWindow(), we must only capture
+        // after the decoder is created.
+        if (strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0) {
+            // Native Wayland: Capture on SDL_WINDOWEVENT_ENTER
+            needsFirstEnterCapture = true;
+        }
+        else {
+            // X11/XWayland: Capture after decoder creation
+            needsPostDecoderCreationCapture = true;
+        }
     }
-    else {
-        // X11/XWayland: Capture after decoder creation
-        needsPostDecoderCreationCapture = true;
-    }
-
-    // Stop text input. SDL enables it by default
-    // when we initialize the video subsystem, but this
-    // causes an IME popup when certain keys are held down
-    // on macOS.
-    SDL_StopTextInput();
 
     // Disable the screen saver if requested
     if (m_Preferences->keepAwake) {
@@ -2684,6 +3141,20 @@ void Session::exec()
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
+    auto notifyDecoderWindowState = [this](uint32_t stateChangeFlags) {
+        if (m_VideoDecoder == nullptr) {
+            return;
+        }
+
+        WINDOW_STATE_CHANGE_INFO windowChangeInfo = {};
+        windowChangeInfo.window = m_Window;
+        windowChangeInfo.stateChangeFlags = stateChangeFlags;
+
+        // State-only notifications are advisory.  Legacy renderers may return
+        // false for these new flags, but they must never force a renderer reset.
+        m_VideoDecoder->notifyWindowChanged(&windowChangeInfo);
+    };
+
     for (;;) {
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
@@ -2696,6 +3167,10 @@ void Session::exec()
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
         if (!SDL_WaitEventTimeout(&event, 1000)) {
+            // The clipboard is read on every wake, the idle one included: on Windows SDL
+            // reports a clipboard change only when the window regains focus (§79.5b).
+            if (m_ClipboardSync)
+                m_ClipboardSync->poll();
             presence.runCallbacks();
             continue;
         }
@@ -2712,15 +3187,28 @@ void Session::exec()
             // ARM core in the Steam Link, so we will wait 10 ms instead.
             SDL_Delay(10);
 #endif
+            if (m_ClipboardSync)
+                m_ClipboardSync->poll();
             presence.runCallbacks();
             continue;
         }
 #endif
+        if (m_ClipboardSync)
+            m_ClipboardSync->poll();
+
         switch (event.type) {
         case SDL_QUIT:
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Quit event received");
             goto DispatchDeferredCleanup;
+
+        case SDL_APP_WILLENTERBACKGROUND:
+            notifyDecoderWindowState(WINDOW_STATE_CHANGE_SUSPENDED);
+            break;
+
+        case SDL_APP_DIDENTERFOREGROUND:
+            notifyDecoderWindowState(WINDOW_STATE_CHANGE_RESTORED);
+            break;
 
         case SDL_USEREVENT:
             switch (event.user.code) {
@@ -2766,6 +3254,17 @@ void Session::exec()
             break;
 
         case SDL_WINDOWEVENT:
+            switch (event.window.event) {
+            case SDL_WINDOWEVENT_MINIMIZED:
+            case SDL_WINDOWEVENT_HIDDEN:
+                notifyDecoderWindowState(WINDOW_STATE_CHANGE_MINIMIZED);
+                break;
+            case SDL_WINDOWEVENT_RESTORED:
+            case SDL_WINDOWEVENT_SHOWN:
+                notifyDecoderWindowState(WINDOW_STATE_CHANGE_RESTORED);
+                break;
+            }
+
             // Early handling of some events
             switch (event.window.event) {
             case SDL_WINDOWEVENT_FOCUS_LOST:
@@ -2773,12 +3272,18 @@ void Session::exec()
                     m_AudioMuted = true;
                 }
                 m_InputHandler->notifyFocusLost();
+                // Leaving the stream: fetch the host's clipboard now, for the Ctrl+V to come.
+                if (m_ClipboardSync)
+                    m_ClipboardSync->onFocusLost();
                 break;
             case SDL_WINDOWEVENT_FOCUS_GAINED:
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted = false;
                 }
                 m_InputHandler->notifyFocusGained();
+                // Back in the stream: send what was copied meanwhile before it is pasted.
+                if (m_ClipboardSync)
+                    m_ClipboardSync->onFocusGained();
                 break;
             case SDL_WINDOWEVENT_LEAVE:
                 m_InputHandler->notifyMouseLeave();
@@ -2848,21 +3353,52 @@ void Session::exec()
                 }
 
                 int newDisplayIndex = SDL_GetWindowDisplayIndex(m_Window);
+
+                // A DISPLAY_CHANGED notification can describe a refresh-mode
+                // switch on the same monitor, not just a move to another
+                // display. Some backends report that mode transition as a
+                // size change instead, so cover both before letting an
+                // adapter retain the old immutable timing period.
+                bool refreshMayHaveChanged = newDisplayIndex != currentDisplayIndex ||
+                    event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+                refreshMayHaveChanged = refreshMayHaveChanged ||
+                    event.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED;
+#endif
+                if (m_PresentationSettings.enableVrr && refreshMayHaveChanged) {
+                    int currentRefreshRate = 0;
+                    if (!StreamUtils::tryGetDisplayRefreshRate(m_Window,
+                                                               currentRefreshRate) ||
+                            currentRefreshRate != m_PresentationSettings.refreshRate) {
+                        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                    "VRR disabled for this session after display refresh changed or became unavailable; falling back to fixed pacing");
+                        m_PresentationSettings.enableVrr = false;
+                        m_VrrInactiveReason = "display refresh changed";
+                        forceRecreation = true;
+                    }
+                }
+
                 if (newDisplayIndex != currentDisplayIndex) {
                     windowChangeInfo.stateChangeFlags |= WINDOW_STATE_CHANGE_DISPLAY;
 
                     windowChangeInfo.displayIndex = newDisplayIndex;
 
-                    // If the refresh rates have changed, we will need to go through the full
-                    // decoder recreation path to ensure Pacer is switched to the new display
-                    // and that we apply any V-Sync disablement rules that may be needed for
-                    // this display.
+                    // A VRR session's refresh is intentionally immutable. If
+                    // the window crosses to a display with a different (or
+                    // unreadable) refresh, recreate the decoder on the safe
+                    // legacy path instead of pacing against a stale period.
                     SDL_DisplayMode oldMode, newMode;
                     if (SDL_GetCurrentDisplayMode(currentDisplayIndex, &oldMode) < 0 ||
                             SDL_GetCurrentDisplayMode(newDisplayIndex, &newMode) < 0 ||
                             oldMode.refresh_rate != newMode.refresh_rate) {
                         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                     "Forcing renderer recreation due to refresh rate change between displays");
+                        if (m_PresentationSettings.enableVrr) {
+                            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                        "VRR disabled for this session after display refresh changed; falling back to fixed pacing");
+                            m_PresentationSettings.enableVrr = false;
+                            m_VrrInactiveReason = "display refresh changed";
+                        }
                         forceRecreation = true;
                     }
                 }
@@ -2896,8 +3432,27 @@ void Session::exec()
 
             SDL_LockMutex(m_DecoderLock);
 
+            // ⚠️ 6.0.0 (§73.19) — the crash both dumps of 16/09 recorded. From here to the end
+            // of chooseDecoder() this thread pumps window messages more than once
+            // (flushWindowEvents(), the renderer teardown, D3D11 creation), and Qt runs its
+            // timers inside those pumps. SessionTelemetrySampler then took m_DecoderLock — an
+            // SDL mutex is recursive, so on the same thread it succeeds — and ran a
+            // dynamic_cast on the decoder this block had just deleted; on freed memory MSVC
+            // throws std::__non_rtti_object, and nothing catches it. VRR made it frequent,
+            // because a decode-ready fence timeout lands here several times a minute.
+            //
+            // Two guards: the pointer is detached BEFORE the delete, and readers skip while
+            // m_ReplacingVideoDecoder is set — chooseDecoder() assigns the new decoder before
+            // initialising it and deletes it before nulling it on failure, so a null pointer
+            // alone would not cover the whole window.
+            m_ReplacingVideoDecoder = true;
+
             // Destroy the old decoder
-            delete m_VideoDecoder;
+            {
+                IVideoDecoder* oldDecoder = m_VideoDecoder;
+                m_VideoDecoder = nullptr;
+                delete oldDecoder;
+            }
 
             // Insert a barrier to discard any additional window events
             // that could cause the renderer to be and recreated again.
@@ -2941,24 +3496,31 @@ void Session::exec()
                                    s_ActiveSession->m_VideoDecoder,
                                    enableVsync ? (int)m_Preferences->framePacingMode
                                                : (int)StreamingPreferences::FP_OFF,
-                                   // 5.6.0. The cascade is resolved here rather than in the
-                                   // renderer so that all three arrive already agreeing:
-                                   // V-Sync (which the refresh-rate check just above can
-                                   // force off whatever the profile says), frame pacing,
-                                   // and the setting itself — all read from the session's
-                                   // preferences, which is where a host profile's overrides
-                                   // have been applied. The renderer gates on the same three
-                                   // again plus the refresh ratio; it is the only thing that
-                                   // knows the ratio, and nothing here tries to guess it.
-                                   enableVsync &&
-                                   m_Preferences->framePacingMode != StreamingPreferences::FP_OFF &&
-                                   m_Preferences->fractionalVsync)) {
+                                   // 5.6.0 + 6.0.0: the cascade is no longer rebuilt here.
+                                   // snapshotPresentationSettings() resolved it once, from
+                                   // the session's cloned preferences, and also settled the
+                                   // mutual exclusion with VRR. Two places deciding this was
+                                   // the shape of the defect §64 warns about.
+                                   m_PresentationSettings.fractionalVsync,
+                                   // VRR (6.0.0): from the session snapshot, never from the live
+                                   // preferences — it is taken once in initialize(), so a decoder
+                                   // reset mid-stream cannot land on a different pacing mode than
+                                   // the one the session was qualified for. effectiveVrr points
+                                   // back at the snapshot: the renderer is allowed to refuse.
+                                   m_PresentationSettings.enableVrr,
+                                   m_PresentationSettings.refreshRate,
+                                   &m_PresentationSettings.enableVrr,
+                                   m_PresentationSettings.smoothVrrFrameTiming,
+                                   m_PresentationSettings.vrrLatencyMode)) {
+                    m_ReplacingVideoDecoder = false;
                     SDL_UnlockMutex(m_DecoderLock);
                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                                  "Failed to recreate decoder after reset");
                     emit displayLaunchError(tr("Unable to initialize video decoder. Please check your streaming settings and try again."));
                     goto DispatchDeferredCleanup;
                 }
+
+                m_ReplacingVideoDecoder = false;
 
                 // As of SDL 2.0.12, SDL_RecreateWindow() doesn't carry over mouse capture
                 // or mouse hiding state to the new window. By capturing after the decoder
@@ -3054,6 +3616,13 @@ void Session::exec()
     }
 
 DispatchDeferredCleanup:
+    m_EventLoopDone = true;
+
+    // No stream left to measure or to stop: see the note where the poller is created. Before
+    // ClipboardSync::finish() below, which it no longer has anything to tell.
+    if (m_HostMetricsPoller)
+        m_HostMetricsPoller->stop();
+
     // Switch back to synchronous logging mode
     StreamUtils::exitAsyncLoggingMode();
 
@@ -3080,6 +3649,11 @@ DispatchDeferredCleanup:
     if (m_TelemetrySampler)
         m_TelemetrySampler->flushAndStop();
 
+    // Same window: a last look at the host's clipboard, any password we hold dropped, the
+    // key let go (CLIPEND). Blocking, like the flush above, and for the same reason.
+    if (m_ClipboardSync)
+        m_ClipboardSync->finish();
+
     // Same window, and for the same reason: the play-time record keeps how the session went,
     // and those totals live in the decoder that is about to be deleted three lines below.
     endPlaytime();
@@ -3088,8 +3662,14 @@ DispatchDeferredCleanup:
     // NB: This must happen before LiStopConnection() for pull-based
     // decoders.
     SDL_LockMutex(m_DecoderLock);
-    delete m_VideoDecoder;
-    m_VideoDecoder = nullptr;
+    // Detached before the delete (6.0.0, §73.19): the destructor tears down D3D11 and
+    // can pump window messages, and a Qt timer running inside that pump must not find
+    // a decoder half-destroyed behind this pointer.
+    {
+        IVideoDecoder* oldDecoder = m_VideoDecoder;
+        m_VideoDecoder = nullptr;
+        delete oldDecoder;
+    }
     SDL_UnlockMutex(m_DecoderLock);
 
     // Propagate state changes from the SDL window back to the Qt window
@@ -3127,15 +3707,26 @@ DispatchDeferredCleanup:
 
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 
-    // Terminate Hue Sync if it was launched for this session.
-    if (m_HueSyncManager) {
-        m_HueSyncManager->terminate();
-        delete m_HueSyncManager;
-        m_HueSyncManager = nullptr;
-    }
-
     // Cleanup can take a while, so dispatch it to a worker thread.
     // When it is complete, it will release our s_ActiveSessionSemaphore
     // reference.
     QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
+}
+
+QString Session::vrrCalibrationContext() const
+{
+    QStringList networks;
+    for (const auto& iface : QNetworkInterface::allInterfaces()) {
+        if (!(iface.flags() & QNetworkInterface::IsUp) ||
+            !(iface.flags() & QNetworkInterface::IsRunning) ||
+            (iface.flags() & QNetworkInterface::IsLoopBack)) continue;
+        QStringList addresses;
+        for (const auto& entry : iface.addressEntries()) addresses << entry.ip().toString();
+        addresses.sort();
+        networks << iface.hardwareAddress() + ":" + addresses.join(",");
+    }
+    networks.sort();
+    return QString("vrr13-history-1|%1|%2|%3|%4|%5")
+        .arg(m_Computer->uuid).arg(m_App.id).arg(m_StreamConfig.bitrate)
+        .arg(QSysInfo::kernelVersion()).arg(networks.join(";"));
 }

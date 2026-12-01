@@ -9,6 +9,8 @@ import ComputerManager 1.0
 import StreamingPreferences 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
+import SignInLaunch 1.0
+import WindowChrome 1.0
 
 ApplicationWindow {
     property bool pollingActive: false
@@ -148,6 +150,13 @@ ApplicationWindow {
                 window.showFullScreen()
             })
         }
+
+        // 8.6.1 (#52): then look that the window really is back as it was, and put it back if
+        // not. On a handheld the rebuild above leaves a normal-state rect sized for Windows' own
+        // caption, which this app's frameless window turns into a shifted page if the window
+        // ever stays there — see WindowChrome::settle. Every mode, not only full screen: the
+        // report says maximized too.
+        WindowChrome.settle(_preStreamVisibility)
     }
 
     id: window
@@ -206,16 +215,21 @@ ApplicationWindow {
      * overrides, which is why overriding the backgrounds did not cover it.
      */
     function applyAccentToMaterial() {
-        Material.accent = Theme.accent
-        Material.primary = Theme.accent
+        // ink, not accent (7.0.0): what Material paints with it — the tab underline, switches,
+        // sliders — are lines on a card, and in Light the raw accent can vanish on white.
+        Material.accent = Theme.ink
+        Material.primary = Theme.ink
+        Material.theme = Theme.light ? Material.Light : Material.Dark
+        Material.background = Theme.ground
+        // 8.3.0 (#48): what Windows still draws of the frame — the border, the window menu —
+        // follows the app's theme instead of Windows'.
+        Qt.styleHints.colorScheme = Theme.light ? Qt.ColorScheme.Light : Qt.ColorScheme.Dark
     }
 
     // This function runs prior to creation of the initial StackView item
     function doEarlyInit() {
-        // Force dark background on all Qt versions for the new design
-        Material.background = Theme.ground
-
-        Material.theme = Material.Dark
+        // Background and Dark/Light are set with the accent now (7.0.0), so that a theme
+        // change reaches Material through the same one place.
         window.applyAccentToMaterial()
 
         SdlGamepadKeyNavigation.enable()
@@ -228,7 +242,13 @@ ApplicationWindow {
         function onChanged() { window.applyAccentToMaterial() }
     }
 
+    // Minimize, maximize and close on the app's floor, with no title bar under them (8.3.0, #48).
+    CaptionButtons { }
+
     Component.onCompleted: {
+        // Before the window is shown: from here on Windows' caption belongs to the page.
+        WindowChrome.attach(window)
+
         // Honor the GUI mode preference (default on first launch: maximised).
         if (SystemProperties.hasDesktopEnvironment) {
             if (StreamingPreferences.uiDisplayMode === StreamingPreferences.UI_MAXIMIZED) {
@@ -244,9 +264,10 @@ ApplicationWindow {
 
         // Display any modal dialogs for configuration warnings
         if (runConfigChecks) {
-            if (SystemProperties.isWow64) {
-                wow64Dialog.open()
-            }
+            // (The "wrong architecture" prompt that opened here on an ARM64 machine was removed
+            //  in 6.3.1. It told the user to download the ARM64 build and opened Moonlight's
+            //  release page: StreamLight publishes an x64 installer only, so the build it named
+            //  does not exist and the page it opened was another product's.)
 
             // Hardware acceleration and unmapped gamepads are checked asynchronously
             SystemProperties.hasHardwareAccelerationChanged.connect(hasHardwareAccelerationChanged)
@@ -282,20 +303,6 @@ ApplicationWindow {
         }
     }
 
-    // It would be better to use TextMetrics here, but it always lays out
-    // the text slightly more compactly than real Text does in ToolTip,
-    // causing unexpected line breaks to be inserted
-    Text {
-        id: tooltipTextLayoutHelper
-        visible: false
-        font: ToolTip.toolTip.font
-        text: ToolTip.toolTip.text
-    }
-
-    // This configures the maximum width of the singleton attached QML ToolTip. If left unconstrained,
-    // it will never insert a line break and just extend on forever.
-    ToolTip.toolTip.contentWidth: Math.min(tooltipTextLayoutHelper.width, 400)
-
     function goBack() {
         stackView.pop()
     }
@@ -304,6 +311,45 @@ ApplicationWindow {
         id: stackView
         anchors.fill: parent
         focus: true
+
+        // ── Transitions (7.0.0) ──────────────────────────────────────────────
+        // Above AppShell this stack only ever holds the curtains — launch, quit, the CLI ones —
+        // and they make their own entrance: the page underneath fades to black, then the curtain
+        // rises out of it. A push therefore only keeps that page up for as long as the curtain
+        // asks. ⚠️ Read from this property and not from currentItem: the curtain sets it when it
+        // is CREATED, i.e. before the push, so nothing depends on whether the StackView has
+        // switched currentItem by the time the transition starts.
+        property int entranceHoldMs: 0
+
+        pushEnter: Transition {}
+        pushExit: Transition {
+            PauseAnimation { duration: stackView.entranceHoldMs }
+        }
+        // Leaving a curtain fades it away over the page it returns to.
+        popEnter: Transition {}
+        popExit: Transition {
+            NumberAnimation {
+                property: "opacity"; from: 1; to: 0
+                duration: Theme.reduceAnimations ? 0 : 450
+                easing.type: Easing.OutCubic
+            }
+        }
+        // One curtain replacing another — a retry, new settings, the next game after a quit —
+        // cross-fades in place.
+        replaceEnter: Transition {
+            NumberAnimation {
+                property: "opacity"; from: 0; to: 1
+                duration: Theme.reduceAnimations ? 0 : 350
+                easing.type: Easing.OutCubic
+            }
+        }
+        replaceExit: Transition {
+            NumberAnimation {
+                property: "opacity"; from: 1; to: 0
+                duration: Theme.reduceAnimations ? 0 : 350
+                easing.type: Easing.OutCubic
+            }
+        }
 
         Component.onCompleted: {
             // Perform our early initialization before constructing the
@@ -342,10 +388,9 @@ ApplicationWindow {
             }
         }
 
-        Keys.onMenuPressed: {
-            var item = stackView.currentItem
-            if (item && item.openSettings) item.openSettings()
-        }
+        // ⚠️ No Keys.onMenuPressed (8.0.0). Moonlight opened Settings on an X nobody took, so X
+        // opened Settings wherever a page has no use for it (the StreamTweak section) and no
+        // prompt said so. Settings is Y, below — the one the status bar prints.
 
         // This is a keypress we've reserved for letting the
         // SdlGamepadKeyNavigation object tell us to show settings
@@ -387,7 +432,7 @@ ApplicationWindow {
             inactivityTimer.stop()
 
             // Restart polling if it was stopped
-            if (!pollingActive) {
+            if (!pollingActive && !SignInLaunch.holding) {
                 ComputerManager.startPolling()
                 pollingActive = true
             }
@@ -397,13 +442,25 @@ ApplicationWindow {
         SdlGamepadKeyNavigation.notifyWindowFocus(visible && active)
     }
 
+    // 8.2.0: started at sign-in, polling waits for the user to pick StreamLight — a host whose
+    // NIC wakes on any directed packet would otherwise be woken for someone going to the desktop.
+    Connections {
+        target: SignInLaunch
+        function onHoldingChanged() {
+            if (!SignInLaunch.holding && window.visible && window.active && !window.pollingActive) {
+                ComputerManager.startPolling()
+                window.pollingActive = true
+            }
+        }
+    }
+
     onActiveChanged: {
         if (active) {
             // Stop the inactivity timer
             inactivityTimer.stop()
 
             // Restart polling if it was stopped
-            if (!pollingActive) {
+            if (!pollingActive && !SignInLaunch.holding) {
                 ComputerManager.startPolling()
                 pollingActive = true
             }
@@ -418,22 +475,6 @@ ApplicationWindow {
         SdlGamepadKeyNavigation.notifyWindowFocus(visible && active)
     }
 
-    function navigateTo(url, objectType)
-    {
-        var existingItem = stackView.find(function(item, index) {
-            return item instanceof objectType
-        })
-
-        if (existingItem !== null) {
-            // Pop to the existing item
-            stackView.pop(existingItem)
-        }
-        else {
-            // Create a new item
-            stackView.push(url)
-        }
-    }
-
     // Keyboard shortcuts preserved from the old toolbar
     Shortcut {
         sequence: StandardKey.Preferences
@@ -443,8 +484,10 @@ ApplicationWindow {
         }
     }
 
+    // sequences, not sequence: since Qt 6.12 New and HelpContents carry a second binding (the
+    // dedicated New and Help keys), and sequence binds only the first and warns about the rest.
     Shortcut {
-        sequence: StandardKey.New
+        sequences: [ StandardKey.New ]
         onActivated: {
             var item = stackView.currentItem
             if (item && item.openAddPc) item.openAddPc()
@@ -452,7 +495,7 @@ ApplicationWindow {
     }
 
     Shortcut {
-        sequence: StandardKey.HelpContents
+        sequences: [ StandardKey.HelpContents ]
         enabled: SystemProperties.hasBrowser
         onActivated: Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide")
     }
@@ -460,7 +503,7 @@ ApplicationWindow {
     ErrorMessageDialog {
         id: noHwDecoderDialog
         headerText: qsTr("HARDWARE ACCELERATION")
-        text: qsTr("No functioning hardware accelerated video decoder was detected by StreamLight." +
+        text: qsTr("No functioning hardware accelerated video decoder was detected by StreamLight. " +
                    "Your streaming performance may be severely degraded in this configuration.")
         helpText: qsTr("Open Help for more on solving this.")
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Fixing-Hardware-Decoding-Problems"
@@ -473,16 +516,6 @@ ApplicationWindow {
                    "Try running with QT_QPA_PLATFORM=wayland or switch to X11.")
         helpText: qsTr("Open Help for more.")
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Fixing-Hardware-Decoding-Problems"
-    }
-
-    NavigableMessageDialog {
-        id: wow64Dialog
-        headerText: qsTr("WRONG ARCHITECTURE")
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        text: qsTr("This build of StreamLight is not optimised for this device. Download the '%1' build for the best performance.").arg(SystemProperties.friendlyNativeArchName)
-        onAccepted: {
-            Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-qt/releases");
-        }
     }
 
     ErrorMessageDialog {

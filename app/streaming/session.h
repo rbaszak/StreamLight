@@ -1,9 +1,12 @@
 #pragma once
 
+#include <atomic>
+
 #include <QAtomicInt>
 #include <QElapsedTimer>
 #include <QSemaphore>
 #include <QQuickWindow>
+#include <QStringList>
 #include <QTimer>
 
 #include <Limelight.h>
@@ -14,11 +17,11 @@
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
 #include "../HostMetricsPoller.h"
+#include "clipboardsync.h"
 #include "../backend/linkmatcher.h"
 #include "../backend/launchgate.h"
 #include "launchcurtain.h"
 #include "../SessionTelemetrySampler.h"
-#include "../HueSyncManager.h"
 
 class SupportedVideoFormatList : public QList<int>
 {
@@ -81,6 +84,10 @@ public:
             {SCM_AV1_MAIN10, VIDEO_FORMAT_AV1_MAIN10},
             {SCM_AV1_HIGH8_444, VIDEO_FORMAT_AV1_HIGH8_444},
             {SCM_AV1_HIGH10_444, VIDEO_FORMAT_AV1_HIGH10_444},
+            {SCM_PYROWAVE, VIDEO_FORMAT_PYROWAVE},
+            {SCM_PYROWAVE_444, VIDEO_FORMAT_PYROWAVE_444},
+            {SCM_PYROWAVE_HDR10, VIDEO_FORMAT_PYROWAVE_HDR10},
+            {SCM_PYROWAVE_HDR10_444, VIDEO_FORMAT_PYROWAVE_HDR10_444},
         };
 
         for (QMap<int, int>::const_iterator it = mapping.cbegin(); it != mapping.cend(); ++it) {
@@ -119,6 +126,23 @@ class Session : public QObject
      */
     Q_PROPERTY(bool waitsForGame READ waitsForGame CONSTANT)
 
+    /**
+     * The badges along the top of the launch curtain (7.0.0): the host, then what this stream
+     * will be — resolution, frame rate, HDR, codec — in the Home card's wording. From the
+     * EFFECTIVE preferences, like waitsForGame, so a host profile or a per-game override is in
+     * them; the stream config itself is only filled in later, by initialize().
+     */
+    Q_PROPERTY(QString hostName READ hostName CONSTANT)
+    Q_PROPERTY(QStringList streamBadges READ streamBadges CONSTANT)
+
+    /**
+     * When the launch screen calls this game late, in ms from the moment the host starts
+     * opening it (7.0.2). Learnt per host and game from the launches that reached the game —
+     * see PlaytimeManager::slowLaunchAfterMs — so a title with a slow start is not "taking
+     * longer than usual" every time. 20 s for a game never launched here.
+     */
+    Q_PROPERTY(int slowLaunchAfterMs READ slowLaunchAfterMs CONSTANT)
+
     friend class SdlInputHandler;
     friend class DeferredSessionCleanupTask;
     friend class AsyncConnectionStartThread;
@@ -133,8 +157,31 @@ public:
     // stayed up until the user pressed B. It also drives the launch screen's "press B" prompt
     // and its slow-launch hint, neither of which should appear when nothing is being waited on.
     bool waitsForGame() const {
-        return !m_UnlockMode && m_StreamTweakEnabled && m_Preferences->waitForGameOnScreen;
+        // 5.9.0: never for a Vibeshine / Vibepollo host control. Remote Input and Remote Monitor
+        // put no game window on screen, and Terminate or a Disconnect never stream at all, so
+        // a wait for "the game on screen" would only run to its cap.
+        //
+        // 6.3.0: never on a resume either, game or app alike. What we are rejoining is already
+        // on the host's screen, and the host's launch watcher is still reporting on the launch
+        // that started it — a phase that has nothing to do with this connection, and that kept
+        // the curtain up over a picture ready from the first frame.
+        // 8.4.0: never for an entry under APPS (the Desktop above all) — see m_IsAppEntry.
+        return !m_UnlockMode && !m_RejoinsRunningApp && !m_IsAppEntry
+            && m_StreamTweakEnabled && m_Preferences->waitForGameOnScreen
+            && hostControlKind(m_App.id, m_App.uuid, m_App.name) == HostControl::None;
     }
+
+    QString hostName() const;
+    QStringList streamBadges() const;
+    int slowLaunchAfterMs() const;
+
+    // 7.0.2: the stream ended with Quit, the host accepted it, and the game is still running
+    // there (quitApp()'s 599). Read by the launch screen in sessionFinished(), after it is set.
+    Q_INVOKABLE bool hostAppStillRunning() const { return m_HostAppStillRunning; }
+    // 7.0.2: the stream ended by quitting the app on the host (Quit session, or the
+    // preference), not by pausing or a disconnect — the case worth asking GAMEALIVE about.
+    Q_INVOKABLE bool endedWithQuit() const { return m_EndedWithQuit; }
+    Q_INVOKABLE QString hostUuid() const { return m_Computer ? m_Computer->uuid : QString(); }
 
     explicit Session(NvComputer* computer, NvApp& app, StreamingPreferences *preferences = nullptr);
     virtual ~Session();
@@ -148,7 +195,6 @@ public:
     // asked for and shows no error over it. Safe at any point: LiInterruptConnection() aborts
     // a handshake in progress, and a session that never started simply never runs.
     Q_INVOKABLE void cancelLaunch();
-    Q_INVOKABLE bool launchWasCancelled() const { return m_LaunchCancelled; }
 
     // Request a clean shutdown of an established session. Unlike interrupt(),
     // this does NOT call LiInterruptConnection() — it only pushes SDL_QUIT and
@@ -156,6 +202,10 @@ public:
     // protocol-level BYE to the host. Use this for stop requests that arrive
     // after the stream is fully running (e.g. StreamTweak "Return to client").
     void requestGracefulStop();
+
+    // A one-line notice from the shared clipboard (6.3.0, §79), in the status corner for 3 s.
+    // It gives way to what already uses that corner — connection warnings, gamepad mouse mode.
+    void showClipboardNotice(const QString& text);
     Q_PROPERTY(QStringList launchWarnings MEMBER m_LaunchWarnings NOTIFY launchWarningsChanged);
 
     static
@@ -176,6 +226,21 @@ public:
     // Host and app of this session — used by the live Stream Settings overlay to
     // resolve which profile layer (per-game / host profile / global) to save to.
     NvComputer* getComputer() const { return m_Computer; }
+
+    // The colour range this stream negotiated. PyroWave (6.4.0) carries none in its
+    // bitstream, so its decoder stamps each frame with this one.
+    int streamColorRange() const { return m_StreamConfig.colorRange; }
+
+    // Whether THIS session runs VRR pacing — the snapshot, which the renderer can still
+    // turn false by refusing it. The live Stream Settings overlay locks Frame pacing on it.
+    bool isVrrActive() const { return m_PresentationSettings.enableVrr; }
+
+    // Whether the user asked for VRR on this session, and — when it is not running — why
+    // Session refused it or turned it off. The reason is a string literal behind an atomic
+    // pointer: it can change mid-stream (display refresh changed) while the decoder thread
+    // formats the overlay. nullptr when nothing was refused here.
+    bool isVrrRequested() const { return m_VrrRequested; }
+    const char* vrrInactiveReason() const { return m_VrrInactiveReason.load(); }
     const NvApp& getApp() const { return m_App; }
 
     // Show or hide the performance overlay — bound to the overlay hotkey
@@ -209,11 +274,23 @@ public:
 
     /** Accessors used by SessionTelemetrySampler for thread-safe decoder stat reads. */
     SDL_mutex*    decoderLock()  const { return m_DecoderLock;  }
+    // True while Session is replacing the decoder after a renderer reset (6.0.0, §73.19).
+    // Readers that can run inside a window-message pump on this thread — Qt timers — must
+    // skip, because videoDecoder() is not a usable object for that whole stretch.
+    bool          isReplacingVideoDecoder() const { return m_ReplacingVideoDecoder; }
     IVideoDecoder* videoDecoder() const { return m_VideoDecoder; }
+    QString vrrCalibrationContext() const;
 
     void flushWindowEvents();
 
     void setShouldExit(bool quitHostApp = false);
+
+    // The two ways out a user asks for from inside the stream (Quit session / Pause session
+    // shortcuts): end the stream, and close the app on the host — or leave it running to be
+    // resumed. Either answer overrides "Quit app on host after closing the stream", which is
+    // left to decide every other way a stream ends (closing the window, a signal, a CLI
+    // launch's default).
+    void requestEnd(bool quitHostApp);
 
     // True if the last connection terminated because no video traffic ever
     // arrived from the host (ML_ERROR_NO_VIDEO_TRAFFIC). This is usually a
@@ -287,7 +364,6 @@ public:
     // (which exists to reveal the window, the one thing we must not do) and telemetry
     // (nothing here is worth recording).
     Q_INVOKABLE void setUnlockMode(bool on) { m_UnlockMode = on; }
-    Q_INVOKABLE bool isUnlockMode() const   { return m_UnlockMode; }
 
     /**
      * A left click, to dismiss the lock-screen shade. Deliberately not a keystroke: if the
@@ -344,6 +420,11 @@ signals:
 
     void displayLaunchError(QString text);
 
+    // 5.9.0. The host answered the launch with HTTP 410: not a failure but a finished action
+    // (Terminate, Disconnect) or a request to confirm by launching the same entry again. Apollo
+    // established the convention and Vibeshine / Vibepollo 2.0 use it for their host controls.
+    void launchNotice(QString text, bool needsConfirmation);
+
     void quitStarting();
 
     void sessionFinished(int portTestResult);
@@ -365,6 +446,8 @@ private:
     void emitLaunchWarning(QString text);
 
     bool populateDecoderProperties(SDL_Window* window);
+
+    void snapshotPresentationSettings(SDL_Window* window);
 
     IAudioRenderer* createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATION opusConfig);
 
@@ -410,7 +493,13 @@ private:
                        bool testOnly,
                        IVideoDecoder*& chosenDecoder,
                        int framePacingMode = 0,
-                       bool fractionalVsync = false);
+                       bool fractionalVsync = false,
+                       // VRR (6.0.0): enableVrr is the request, effectiveVrr the answer —
+                       // the renderer can still refuse it. vrrDisplayRefreshHz is strict:
+                       // zero means the session was never qualified for VRR.
+                       bool enableVrr = false, int vrrDisplayRefreshHz = 0,
+                       bool* effectiveVrr = nullptr, bool smoothVrrFrameTiming = true,
+                       int vrrLatencyMode = 0);
 
     static
     void clStageStarting(int stage);
@@ -465,7 +554,27 @@ private:
     static
     int drSubmitDecodeUnit(PDECODE_UNIT du);
 
+    struct PresentationSettings {
+        bool effectiveVsync = false;
+        bool enableFramePacing = false;
+        bool enableVrr = false;
+        int vrrLatencyMode = 0;
+        bool smoothVrrFrameTiming = true;
+        // Resolved in snapshotPresentationSettings(): the §64 cascade, and off whenever
+        // VRR is on — the two are mutually exclusive.
+        bool fractionalVsync = false;
+        int refreshRate = 0;
+        StreamingPreferences::WindowMode effectiveWindowMode = StreamingPreferences::WM_WINDOWED;
+        StreamingPreferences::VideoDecoderSelection decoderSelection = StreamingPreferences::VDS_AUTO;
+    };
+
     StreamingPreferences* m_Preferences;
+    PresentationSettings m_PresentationSettings;
+    bool m_VrrRequested = false;
+    std::atomic<const char*> m_VrrInactiveReason{nullptr};
+    // Main thread only, like its one reader (SessionTelemetrySampler): the re-entrancy it
+    // guards against is on the same thread, so there is nothing to synchronise.
+    bool m_ReplacingVideoDecoder = false;
     bool m_IsFullScreen;
     SupportedVideoFormatList m_SupportedVideoFormats; // Sorted in order of descending priority
     STREAM_CONFIGURATION m_StreamConfig;
@@ -507,6 +616,11 @@ private:
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
 
+    // What requestEnd() asked for: -1 = nothing (the preference decides), 0 = keep the host
+    // app running, 1 = quit it. Written on the main thread before the SDL_QUIT that ends the
+    // loop, read by the cleanup task that the loop's end starts.
+    int m_HostAppOnEnd = -1;
+
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
 
@@ -524,11 +638,21 @@ private:
 
     Overlay::OverlayManager m_OverlayManager;
     HostMetricsPoller*       m_HostMetricsPoller      = nullptr;
+    ClipboardSync*           m_ClipboardSync          = nullptr;
+    // True while the status corner shows a clipboard notice and nothing has written over it
+    // since. Cleared from the connection-status callback (another thread), hence atomic.
+    std::atomic<bool>        m_ClipboardNoticeShown{false};
+    bool                     m_EventLoopDone          = false;   // exec()'s loop has returned
     LinkMatcher*             m_LinkMatcher            = nullptr;
     LaunchGate*              m_LaunchGate             = nullptr;
+    // The host's elapsed_ms when it reported this game ready (7.0.2): what a launch that
+    // reached the game took, kept for PlaytimeManager::recordLaunchTime. 0 = never ready.
+    qint64                   m_GateReadyMs            = 0;
+    // Set by the cleanup task before it emits sessionFinished (see hostAppStillRunning()).
+    bool                     m_HostAppStillRunning    = false;
+    bool                     m_EndedWithQuit          = false;
     LaunchCurtain            m_Curtain;
     SessionTelemetrySampler* m_TelemetrySampler       = nullptr;
-    HueSyncManager*          m_HueSyncManager         = nullptr;
 
     // ── Play time (5.7.0) ────────────────────────────────────────────────────────────────
     /*
@@ -559,6 +683,21 @@ private:
     // nothing else expects it. Gates the metrics poller, the telemetry sampler, the launch
     // gate and the link match.
     bool m_StreamTweakEnabled = false;
+
+    // 6.3.0: the host was already running this very app when the session was built — Resume
+    // from Home or from the host page, a no-video retry, a live reconfigure. Latched for the
+    // same reason as the flag above: waitsForGame() is read at the gate AND at the reveal, and
+    // currentGameId turns non-zero halfway through every fresh launch, so a live read would
+    // make the two disagree and the window would never be revealed. Compared with the app's
+    // id, not just with zero: a different game still running is one the UI is about to quit,
+    // and the launch that follows is a real one. The /resume-or-/launch choice on the wire,
+    // in startConnectionAsync(), is untouched.
+    bool m_RejoinsRunningApp = false;
+    // 8.4.0: the entry sits under APPS on the host page — the Desktop, Steam Big Picture, a
+    // tool — with the user's moves between GAMES and APPS honoured, as AppModel::isApp() does.
+    // The launch curtain waits for a GAME window; an app has none to wait for, and the wait
+    // only ran to its cap, or to "See the host" (Marcello, 03/11/2026). Fixed in the constructor.
+    bool m_IsAppEntry = false;
 
     // Remote PIN unlock. The buffer is fixed and small: a Windows Hello PIN is a handful of
     // digits, and a fixed array is something we can actually overwrite afterwards.

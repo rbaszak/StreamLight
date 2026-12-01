@@ -1,8 +1,12 @@
 #include "streaming/session.h"
 
 #include <Limelight.h>
+#include <ControllerHaptics.h>
 #include "SDL_compat.h"
+#include "streaming/input/dualsensehaptics.h"
+#include "backend/uisound.h"
 #include "settings/mappingmanager.h"
+#include "utils.h"
 #include "streaming/video/streamsettingsoverlay.h"
 
 #include <QtMath>
@@ -202,6 +206,26 @@ Uint32 SdlInputHandler::mouseEmulationTimerCallback(Uint32 interval, void *param
     return interval;
 }
 
+static void updateAnalogStickAxis(short& value, short newValue, bool& dirty)
+{
+#ifdef STEAM_LINK
+    // Use a deadzone on Steam Link to reduce CPU usage from idle joysticks
+    newValue = abs(newValue) < 1500 ? 0 : newValue;
+#endif
+    dirty |= (newValue != value);
+    value = newValue;
+}
+
+static void updateTriggerAxis(unsigned char& value, unsigned char newValue, bool& dirty)
+{
+#ifdef STEAM_LINK
+    // Use a deadzone on Steam Link to reduce CPU usage from idle joysticks
+    newValue = newValue < 10 ? 0 : newValue;
+#endif
+    dirty |= (newValue != value);
+    value = newValue;
+}
+
 void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
 {
     SDL_JoystickID gameControllerId = event->which;
@@ -212,11 +236,12 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
 
     // Batch all pending axis motion events for this gamepad to save CPU time
     SDL_Event nextEvent;
+    bool dirty = false;
     for (;;) {
         switch (event->axis)
         {
             case SDL_CONTROLLER_AXIS_LEFTX:
-                state->lsX = event->value;
+                updateAnalogStickAxis(state->lsX, event->value, dirty);
                 break;
             case SDL_CONTROLLER_AXIS_LEFTY:
                 // Signed values have one more negative value than
@@ -224,19 +249,19 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
                 // could actually cause the value to overflow and
                 // wrap around to be negative again. Avoid that by
                 // capping the value at 32767.
-                state->lsY = -qMax(event->value, (short)-32767);
+                updateAnalogStickAxis(state->lsY, -qMax(event->value, (short)-32767), dirty);
                 break;
             case SDL_CONTROLLER_AXIS_RIGHTX:
-                state->rsX = event->value;
+                updateAnalogStickAxis(state->rsX, event->value, dirty);
                 break;
             case SDL_CONTROLLER_AXIS_RIGHTY:
-                state->rsY = -qMax(event->value, (short)-32767);
+                updateAnalogStickAxis(state->rsY, -qMax(event->value, (short)-32767), dirty);
                 break;
             case SDL_CONTROLLER_AXIS_TRIGGERLEFT:
-                state->lt = (unsigned char)(event->value * 255UL / 32767);
+                updateTriggerAxis(state->lt, (unsigned char)(event->value * 255UL / 32767), dirty);
                 break;
             case SDL_CONTROLLER_AXIS_TRIGGERRIGHT:
-                state->rt = (unsigned char)(event->value * 255UL / 32767);
+                updateTriggerAxis(state->rt, (unsigned char)(event->value * 255UL / 32767), dirty);
                 break;
             default:
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -261,7 +286,7 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
     }
 
     // Only send the gamepad state to the host if it's not in mouse emulation mode
-    if (state->mouseEmulationTimer == 0) {
+    if (state->mouseEmulationTimer == 0 && dirty) {
         sendGamepadState(state);
     }
 }
@@ -403,11 +428,22 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected quit gamepad button combo");
 
-        // Push a quit event to the main loop
-        SDL_Event event;
-        event.type = SDL_QUIT;
-        event.quit.timestamp = SDL_GetTicks();
-        SDL_PushEvent(&event);
+        // Ends the stream and closes the app on the host
+        Session::get()->requestEnd(true);
+
+        // Clear buttons down on this gamepad
+        LiSendMultiControllerEvent(state->index, m_GamepadMask,
+                                   0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+
+    // Handle the configurable pause combo (default LB+RB+Y): same way out, app left running.
+    // NO_GAMEPAD_QUIT silences it too — it exists to keep the pad from ending a stream at all.
+    if (m_PadPauseMask != 0 && state->buttons == m_PadPauseMask && qgetenv("NO_GAMEPAD_QUIT") != "1") {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Detected pause gamepad button combo");
+
+        Session::get()->requestEnd(false);
 
         // Clear buttons down on this gamepad
         LiSendMultiControllerEvent(state->index, m_GamepadMask,
@@ -420,7 +456,7 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected stats toggle gamepad combo");
 
-        // Cycle the stats overlay: Off -> Minimal -> Default -> Full -> Off ...
+        // Show or hide the stats overlay (what it shows is chosen in Settings > Overlay)
         Session::get()->togglePerfOverlay();
 
         // Clear buttons down on this gamepad
@@ -435,8 +471,9 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected stream settings gamepad combo");
 
-        // Open the live Stream Settings overlay (input is captured while open).
-        m_StreamSettings->open();
+        // Open the live Stream Settings overlay (input is captured while open), its prompts
+        // drawn for this pad.
+        m_StreamSettings->open(state->controller);
 
         // Clear buttons down on this gamepad
         LiSendMultiControllerEvent(state->index, m_GamepadMask,
@@ -463,23 +500,39 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
                 case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  key = Qt::Key_Down;   break;
                 case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  key = Qt::Key_Left;   break;
                 case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: key = Qt::Key_Right;  break;
-                case SDL_CONTROLLER_BUTTON_A:          key = Qt::Key_Return; break;
+                // Space, not Return (7.0.0, #35): A presses the key under the cursor, while
+                // Return from a real keyboard submits the PIN. Sent as Return they could not
+                // be told apart, and Enter typed the focused digit instead of signing in.
+                case SDL_CONTROLLER_BUTTON_A:          key = Qt::Key_Space;  break;
                 case SDL_CONTROLLER_BUTTON_B:          key = Qt::Key_Escape; break;
                 default: break;
                 }
                 if (key != 0) {
-                    // The Qt window is the one on screen — the stream window is hidden and has
-                    // no focus. postEvent is thread-safe, which matters: we are on SDL's pump.
-                    QWindow* w = QGuiApplication::focusWindow();
-                    if (w == nullptr && !QGuiApplication::topLevelWindows().isEmpty()) {
-                        w = QGuiApplication::topLevelWindows().first();
-                    }
-                    if (w != nullptr) {
-                        QCoreApplication::postEvent(
-                            w, new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier));
-                        QCoreApplication::postEvent(
-                            w, new QKeyEvent(QEvent::KeyRelease, key, Qt::NoModifier));
-                    }
+                    /*
+                     * The Qt window is the one on screen — the stream window is hidden and has
+                     * no focus. We are on SDL's pump, so the delivery is queued to the GUI
+                     * thread, and there it is SENT rather than posted (05/11/2026): only a sent
+                     * event says afterwards whether a control took it, which is what the
+                     * navigation sound needs — the same rule as SdlGamepadKeyNavigation::sendKey,
+                     * which this path never went through, so the PIN pad had no sounds at all.
+                     * UiSound's own filter only hears the real keyboard, so this is one sound.
+                     */
+                    QMetaObject::invokeMethod(qApp, [key]() {
+                        QWindow* w = QGuiApplication::focusWindow();
+                        if (w == nullptr && !QGuiApplication::topLevelWindows().isEmpty()) {
+                            w = QGuiApplication::topLevelWindows().first();
+                        }
+                        if (w == nullptr) {
+                            return;
+                        }
+                        const bool wasText = UiSound::focusIsText(w);
+                        QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+                        QCoreApplication::sendEvent(w, &press);
+                        UiSound::get()->noteKey(w, key, Qt::NoModifier, false,
+                                                press.isAccepted(), wasText);
+                        QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+                        QCoreApplication::sendEvent(w, &release);
+                    }, Qt::QueuedConnection);
                 }
             }
             return;
@@ -566,7 +619,9 @@ void SdlInputHandler::handleControllerTouchpadEvent(SDL_ControllerTouchpadEvent*
         return;
     }
 
-    LiSendControllerTouchEvent((uint8_t)state->index, eventType, event->finger, event->x, event->y, event->pressure);
+    LiSendControllerTouchEvent2((uint8_t)state->index, eventType,
+                                (uint8_t)event->touchpad, event->finger,
+                                event->x, event->y, event->pressure);
 }
 
 #endif
@@ -731,6 +786,11 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
             SDL_free((void*)mapping);
         }
 
+        // DualSense waveform haptics (7.0.0, from Nonary): Bluetooth through SAxense
+        // reports on SDL's own HID path, USB through the pad's 4-channel audio endpoint.
+        // Before the arrival event, which advertises LI_CCAP_HAPTICS_PCM.
+        state->hapticsAttached = DualSenseHaptics::attach(state->index, state->controller);
+
         // Add this gamepad to the gamepad mask
         if (m_MultiController) {
             // NB: Don't assert that it's unset here because we will already
@@ -768,6 +828,9 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
         }
         if (SDL_GameControllerGetNumTouchpads(state->controller) > 0) {
             capabilities |= LI_CCAP_TOUCHPAD;
+            if (SDL_GameControllerGetNumTouchpads(state->controller) > 1) {
+                capabilities |= LI_CCAP_DUAL_TOUCHPAD;
+            }
         }
         if (SDL_GameControllerHasSensor(state->controller, SDL_SENSOR_ACCEL)) {
             capabilities |= LI_CCAP_ACCEL;
@@ -780,6 +843,9 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
         }
         if (SDL_GameControllerHasLED(state->controller)) {
             capabilities |= LI_CCAP_RGB_LED;
+        }
+        if (state->hapticsAttached) {
+            capabilities |= LI_CCAP_HAPTICS_PCM;
         }
 
         uint8_t type;
@@ -802,7 +868,32 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
             type = LI_CTYPE_NINTENDO;
             break;
         default:
-            type = LI_CTYPE_UNKNOWN;
+            // These Steam Controller VID/PID combos come from SDL's controller_list.h
+            // TODO: Use SDL_GAMEPAD_TYPE_STEAM on SDL 3.6+
+            if (vendorId == 0x28de) {
+                switch (productId) {
+                case 0x1101:
+                case 0x1102:
+                case 0x1105:
+                case 0x1106:
+                case 0x1142:
+                case 0x1201:
+                case 0x1202:
+                case 0x1205:
+                case 0x1302:
+                case 0x1303:
+                case 0x1304:
+                case 0x1305:
+                    type = LI_CTYPE_STEAM;
+                    break;
+                default:
+                    type = LI_CTYPE_UNKNOWN;
+                    break;
+                }
+            }
+            else {
+                type = LI_CTYPE_UNKNOWN;
+            }
             break;
         }
 
@@ -834,6 +925,8 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
                 SDL_RemoveTimer(state->mouseEmulationTimer);
             }
 
+            // The waveform worker may still touch the controller: join it first.
+            if (state->hapticsAttached) DualSenseHaptics::detach(state->index);
             SDL_GameControllerClose(state->controller);
 
 #if !SDL_VERSION_ATLEAST(2, 0, 9)
@@ -898,6 +991,11 @@ void SdlInputHandler::rumble(unsigned short controllerNumber, unsigned short low
 {
     // Make sure the controller number is within our supported count
     if (controllerNumber >= MAX_GAMEPADS) {
+        return;
+    }
+
+    // A waveform being played takes precedence over legacy rumble (7.0.0, from Nonary).
+    if (DualSenseHaptics::playing(controllerNumber)) {
         return;
     }
 
@@ -973,6 +1071,15 @@ void SdlInputHandler::setMotionEventState(uint16_t controllerNumber, uint8_t mot
         return;
     }
 
+    uint16_t reportRateHzLimit;
+    if (Utils::getEnvironmentVariableOverride("SENSOR_REPORT_RATE_LIMIT_HZ", &reportRateHzLimit) &&
+        reportRateHz > reportRateHzLimit) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Sensor report rate limited to %u Hz by environment variable",
+                    reportRateHzLimit);
+        reportRateHz = reportRateHzLimit;
+    }
+
 #if SDL_VERSION_ATLEAST(2, 0, 14)
     if (m_GamepadState[controllerNumber].controller != nullptr) {
         uint8_t reportPeriodMs = reportRateHz ? (1000 / reportRateHz) : 0;
@@ -1010,7 +1117,7 @@ void SdlInputHandler::setAdaptiveTriggers(uint16_t controllerNumber, DualSenseOu
 
 #if SDL_VERSION_ATLEAST(2, 0, 16)
         // Make sure the controller number is within our supported count
-    if (controllerNumber <= MAX_GAMEPADS &&
+    if (controllerNumber < MAX_GAMEPADS &&
         // and we have a valid controller
         m_GamepadState[controllerNumber].controller != nullptr &&
         // and it's a PS5 controller

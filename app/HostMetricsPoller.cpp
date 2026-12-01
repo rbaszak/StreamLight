@@ -13,6 +13,7 @@ HostMetricsPoller::HostMetricsPoller(const QString& hostAddress, QObject* parent
             this,     &HostMetricsPoller::poll);
 
     m_timer.setInterval(1000);
+    m_clock.start();
 }
 
 void HostMetricsPoller::start()
@@ -28,6 +29,8 @@ void HostMetricsPoller::stop()
 HostMetrics HostMetricsPoller::latestMetrics() const
 {
     QMutexLocker locker(&m_mutex);
+    if (m_receivedAtMs < 0 || m_clock.elapsed() - m_receivedAtMs > kStaleAfterMs)
+        return HostMetrics{};
     return m_metrics;
 }
 
@@ -49,9 +52,15 @@ void HostMetricsPoller::onStatsReceived(const QString& statsJson)
 {
     m_pendingRequest = false;
 
+    // Stopped while this was in flight: the stream it belonged to is over. Its "stop":1 in
+    // particular must go nowhere — it becomes SDL_QUIT, and with no stream loop running the
+    // one reading SDL's queue is the GUI's gamepad navigation, which quits the whole app on it.
+    if (!m_timer.isActive())
+        return;
+
     // Empty string means the connection failed — keep the last known values
     // rather than resetting to -1, so the overlay doesn't flicker on transient
-    // network hiccups.
+    // network hiccups. They expire in latestMetrics() if no reply follows.
     if (statsJson.isEmpty() || statsJson == QStringLiteral("STATS_UNAVAILABLE"))
         return;
 
@@ -68,10 +77,22 @@ void HostMetricsPoller::onStatsReceived(const QString& statsJson)
     if (obj.value(QStringLiteral("stop")).toInt() == 1)
         emit stopRequested();
 
+    // The host's clipboard sequence number (StreamTweak 8.7.0, only while it shares its
+    // clipboard). The host never pushes: this is how the client learns there is something new
+    // to ask for with CLIPGET. Absent means nothing to report — not a change.
+    //
+    // ⚠️ Reported on every reply, not only when it moves: ClipboardSync is created after the
+    // poller, and the first number it hears is where it starts from. Filtering here would hand
+    // it the first CHANGE as that starting point, and the copy behind it would be lost.
+    QJsonValue clip = obj.value(QStringLiteral("clip"));
+    if (clip.isDouble())
+        emit hostClipboardSeq(static_cast<qint64>(clip.toDouble()));
+
     HostMetrics parsed = parseObject(obj);
 
     QMutexLocker locker(&m_mutex);
     m_metrics = parsed;
+    m_receivedAtMs = m_clock.elapsed();
 }
 
 HostMetrics HostMetricsPoller::parseObject(const QJsonObject& obj)
